@@ -141,9 +141,7 @@ export interface TurnHooks {
 
 interface ActiveTurnPin {
   readonly turnId: number;
-  readonly pinnedTurnGen: number;
-  readonly pinnedReadOnly: boolean;
-  readonly pinnedMaxSteps: number;
+  readonly world: World<HarnessServices>;
   stepsInTurn: number;
 }
 
@@ -205,17 +203,31 @@ function findDuplicatePromptSectionId(
   return null;
 }
 
+// Persist the events selected by each pure step without retaining a second log.
+function appendStepEvents(store: SessionStoreService, next: HarnessTurnState): void {
+  for (let i = store.events().length; i < next.log.length; i++) {
+    const e = next.log[i]!;
+    store.append(e.kind, e.turnId, e.worldGen, e.role, e.content, e.toolName);
+  }
+}
+
 export class ChordHarness {
   private readonly chord = new Chord<HarnessServices>();
   private readonly options: HarnessOptions;
   private activeTurn: ActiveTurnPin | null = null;
+  private resettingWorld?: World<HarnessServices>;
 
   constructor(options: HarnessOptions = {}) {
     this.options = options;
   }
 
   private isBooted(): boolean {
-    return this.chord.snapshot().generation > 0;
+    // Chord disposes by publishing an empty World with a new generation.
+    return this.chord.snapshot().getService("turnPolicy") !== undefined;
+  }
+
+  private checkSessionWrite(world: World<HarnessServices>): void {
+    if (world === this.resettingWorld) throw new Error("Session reset in progress");
   }
 
   /** Build the declarative module list for a `HarnessProfile`. */
@@ -376,22 +388,37 @@ export class ChordHarness {
    *   - Blocks duplicate prompt `sectionId`s.
    *   - Blocks unintentional restarts of the tied `session-store` unless `allowSessionReset: true`,
    *     and blocks replacing `session-store` while a turn is actively pinned.
+   *   - During replacement, runTurn and compact reject writes to the retiring World.
+   *     After cutover, callers may start a turn on the new World without waiting for drain.
    */
   async reloadProfile(nextProfile: HarnessProfile, options: ReloadOptions = {}): Promise<CommitResult> {
     if (!this.isBooted()) {
       return this.boot(nextProfile);
     }
     const mods = options.rawModulesOverride ?? this.buildProfileModules(nextProfile);
-    return this.chord.commit(mods, {
-      waitForDrain: options.waitForDrain ?? true,
-      gate: ({ plan, diff, modules }) =>
-        this.validateCandidateWorld(
-          modules,
-          plan.modules.map((m) => m.id),
-          diff.toRelease,
-          options.allowSessionReset === true,
-        ),
-    });
+    let retiring: World<HarnessServices> | undefined;
+    try {
+      return await this.chord.commit(mods, {
+        waitForDrain: options.waitForDrain ?? true,
+        gate: ({ plan, diff, modules }) => {
+          const verdict = this.validateCandidateWorld(
+            modules,
+            plan.modules.map((m) => m.id),
+            diff.toRelease,
+            options.allowSessionReset === true,
+          );
+          // No new writes to the old log once the replacement can start reading it.
+          // Normal profile reloads and turns on the new World remain concurrent.
+          if (verdict.ok && diff.toRelease.includes("session-store")) {
+            retiring = this.chord.snapshot();
+            this.resettingWorld = retiring;
+          }
+          return verdict;
+        },
+      });
+    } finally {
+      if (retiring && this.resettingWorld === retiring) this.resettingWorld = undefined;
+    }
   }
 
   /** Assemble the deterministic, budget-bounded system prompt for a pinned `World`. */
@@ -400,8 +427,14 @@ export class ChordHarness {
     let ordered: PromptSectionContribution[];
 
     if (this.options.verifiedPromptSpace) {
-      // Execute the Dafny-verified `observe` function live to determine BOTH inclusion AND slot order!
-      const view = world.space(this.options.verifiedPromptSpace);
+      // Acquired contributions are absent from the pre-acquire gate. Use the
+      // same effective entries for packing and rendering, with unique IDs.
+      const ids = new Set<number>();
+      for (const { payload } of rawItems) {
+        if (ids.has(payload.sectionId)) throw new Error(`Duplicate prompt sectionId ${payload.sectionId}`);
+        ids.add(payload.sectionId);
+      }
+      const view = this.options.verifiedPromptSpace.fold(rawItems);
       const slotted: Array<{ slot: number; section: PromptSectionContribution }> = [];
       const claimedSlots = new Set<number>();
       for (const item of rawItems) {
@@ -433,46 +466,25 @@ export class ChordHarness {
    * Project the authoritative kernel `HarnessTurnState` directly from Chord's live `World`,
    * the authoritative `SessionStore`, and the single in-flight turn pin (zero duplicated state).
    */
-  private projectKernelState(pinnedWorld?: World<HarnessServices>): HarnessTurnState {
-    const activeWorld = this.chord.snapshot();
-    const effectiveWorld = pinnedWorld ?? activeWorld;
-    if (effectiveWorld.generation === 0) {
-      return initialHarnessTurnState(0, false, 8);
-    }
-    const store = effectiveWorld.service("sessionStore");
-    const activePolicy =
-      activeWorld.generation > 0
-        ? activeWorld.service("turnPolicy")
-        : effectiveWorld.service("turnPolicy");
-    const log = [...store.events()];
-    const active = this.activeTurn;
+  private projectKernelState(): HarnessTurnState {
+    const current = this.chord.snapshot();
+    const pin = this.activeTurn;
+    const world = pin?.world ?? current;
+    const policy = world.getService("turnPolicy");
+    if (!policy) return initialHarnessTurnState(0, false, 8);
 
-    if (active) {
-      return {
-        activeWorldGen: activeWorld.generation,
-        activeReadOnly: activePolicy.readOnly,
-        sessionStoreGen: store.acquiredGen,
-        turnPhase: "running",
-        pinnedTurnGen: active.pinnedTurnGen,
-        pinnedReadOnly: active.pinnedReadOnly,
-        turnCount: active.turnId,
-        stepsInTurn: active.stepsInTurn,
-        maxSteps: active.pinnedMaxSteps,
-        log,
-      };
-    }
-
+    const store = world.service("sessionStore");
     return {
-      activeWorldGen: effectiveWorld.generation,
-      activeReadOnly: effectiveWorld.service("turnPolicy").readOnly,
+      activeWorldGen: current.generation,
+      activeReadOnly: current.getService("turnPolicy")?.readOnly ?? false,
       sessionStoreGen: store.acquiredGen,
-      turnPhase: "idle",
-      pinnedTurnGen: 0,
-      pinnedReadOnly: false,
-      turnCount: store.maxTurnId(),
-      stepsInTurn: 0,
-      maxSteps: effectiveWorld.service("turnPolicy").maxSteps,
-      log,
+      turnPhase: pin ? "running" : "idle",
+      pinnedTurnGen: pin?.world.generation ?? 0,
+      pinnedReadOnly: pin ? policy.readOnly : false,
+      turnCount: pin?.turnId ?? store.maxTurnId(),
+      stepsInTurn: pin?.stepsInTurn ?? 0,
+      maxSteps: policy.maxSteps,
+      log: [...store.events()],
     };
   }
 
@@ -487,10 +499,8 @@ export class ChordHarness {
     }
 
     return this.chord.run(async (world) => {
-      if (world.generation === 0) {
-        throw new Error("ChordHarness is not booted");
-      }
-      const st0 = this.projectKernelState(world);
+      this.checkSessionWrite(world);
+      const st0 = this.projectKernelState();
       if (!canStartTurn(st0)) {
         throw new Error("Harness invariant violation: canStartTurn failed (another turn is running)");
       }
@@ -506,16 +516,8 @@ export class ChordHarness {
       const stStart = stepStartTurn(st0, userPrompt);
       const turnId = stStart.turnCount;
 
-      this.activeTurn = {
-        turnId,
-        pinnedTurnGen: pinnedGen,
-        pinnedReadOnly: pinnedPolicy.readOnly,
-        pinnedMaxSteps: pinnedPolicy.maxSteps,
-        stepsInTurn: 0,
-      };
-
-      store.append("turn_start", turnId, pinnedGen, "system", "");
-      store.append("user", turnId, pinnedGen, "user", userPrompt);
+      appendStepEvents(store, stStart);
+      this.activeTurn = { turnId, world, stepsInTurn: stStart.stepsInTurn };
 
       let systemPrompt = "";
       let finalContent = "";
@@ -534,7 +536,7 @@ export class ChordHarness {
           await hooks.afterPin(world);
         }
 
-        while (canRecordModelSuccess(this.projectKernelState(world))) {
+        while (canRecordModelSuccess(this.projectKernelState())) {
           let response: Awaited<ReturnType<LlmAdapterService["complete"]>> | null = null;
           let lastError: unknown = null;
 
@@ -552,12 +554,11 @@ export class ChordHarness {
               lastError = err;
               attemptsInTurn++;
               const msg = err instanceof Error ? err.message : String(err);
-              const cur = this.projectKernelState(world);
+              const cur = this.projectKernelState();
               if (!canRecordModelAttempt(cur)) {
                 throw new Error("Harness invariant violation: canRecordModelAttempt failed");
               }
-              stepRecordModelAttempt(cur, msg);
-              store.append("assistant_attempt", turnId, pinnedGen, "assistant", msg);
+              appendStepEvents(store, stepRecordModelAttempt(cur, msg));
             }
           }
 
@@ -565,9 +566,9 @@ export class ChordHarness {
             throw lastError instanceof Error ? lastError : new Error(String(lastError));
           }
 
-          stepRecordModelSuccess(this.projectKernelState(world), response.content);
-          this.activeTurn.stepsInTurn++;
-          store.append("assistant", turnId, pinnedGen, "assistant", response.content);
+          const success = stepRecordModelSuccess(this.projectKernelState(), response.content);
+          this.activeTurn.stepsInTurn = success.stepsInTurn;
+          appendStepEvents(store, success);
           finalContent = response.content;
 
           if (response.toolCalls.length === 0) {
@@ -599,7 +600,7 @@ export class ChordHarness {
 
               if (
                 !guardVerdict.allow ||
-                !canExecuteToolStep(this.projectKernelState(world), tool.access, pathConfined, !guardVerdict.allow)
+                !canExecuteToolStep(this.projectKernelState(), tool.access, pathConfined, !guardVerdict.allow)
               ) {
                 output = `DENIED (${guardVerdict.reason ?? "policy"} by ${guardVerdict.deniedBy ?? "kernel"})`;
               } else {
@@ -615,21 +616,18 @@ export class ChordHarness {
             }
 
             const argsSummary = JSON.stringify(call.args);
-            stepRecordToolOutcome(this.projectKernelState(world), call.name, argsSummary, output);
-            store.append("tool_call", turnId, pinnedGen, "assistant", argsSummary, call.name);
-            store.append("tool_result", turnId, pinnedGen, "tool", output, call.name);
+            appendStepEvents(store, stepRecordToolOutcome(this.projectKernelState(), call.name, argsSummary, output));
             toolCallsExecuted.push({ name: call.name, allowed, output });
           }
         }
       } finally {
         if (this.activeTurn !== null) {
-          const cur = this.projectKernelState(world);
+          const cur = this.projectKernelState();
           if (!canFinishTurn(cur)) {
             throw new Error("Harness invariant violation: canFinishTurn failed");
           }
-          stepFinishTurn(cur);
           this.activeTurn = null;
-          store.append("turn_end", turnId, pinnedGen, "system", "");
+          appendStepEvents(store, stepFinishTurn(cur));
         }
       }
 
@@ -651,10 +649,10 @@ export class ChordHarness {
   compact(summary: string): void {
     if (!this.isBooted()) throw new Error("ChordHarness is not booted");
     const world = this.chord.snapshot();
+    this.checkSessionWrite(world);
     const store = world.service("sessionStore");
     const cur = this.projectKernelState();
-    stepCompactLog(cur, summary);
-    store.append("compaction", cur.turnCount, world.generation, "system", summary);
+    appendStepEvents(store, stepCompactLog(cur, summary));
   }
 
   snapshot(): World<HarnessServices> {
@@ -662,7 +660,8 @@ export class ChordHarness {
   }
 
   inspectTurnState(): Readonly<HarnessTurnState> {
-    return this.projectKernelState();
+    const state = this.projectKernelState();
+    return { ...state, log: state.log.map(event => ({ ...event })) };
   }
 
   /** Access the isolated read-only subagent filesystem realm (`scope({ realm: "subagent:ro" })`). */
@@ -671,7 +670,7 @@ export class ChordHarness {
   }
 
   async dispose(): Promise<CommitResult> {
-    this.activeTurn = null;
+    // runTurn owns the pin until it records turn_end and exits chord.run().
     return this.chord.dispose();
   }
 }

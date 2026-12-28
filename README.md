@@ -119,7 +119,7 @@ proofs/src/harness_kernel.dfy(.gen) LemmaScript-generated Dafny verified via `ls
 proofs/harness_laws.dfy            Unbounded Dafny proofs of Theorems 1–8 (46 total VCs, 0 errors)
 specs/harness.qnt                  Contract-linked multi-turn + live-reload + retry + compaction spec (5 invariants)
 specs/bug_*.qnt                    4 targeted negative controls (caught in both Quint sim & exhaustive TLC)
-test/harness.test.ts               13 core runtime, JSONL, gate, pinned-turn, slow-release, priority-reload & subagent tests
+test/harness.test.ts               17 core runtime, JSONL, gate, pinned-turn, slow-release, priority-reload & subagent tests
 test/mbt.test.ts                   Live `runQuintMBT` (60 traces, 660 steps, full event + disk observation, 0 mismatches)
 test/witness.test.ts               Real LemmaScript + Dafny prompt packer witness, duplicate sectionId & demo tests
 examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-turn live profile reload)
@@ -131,7 +131,7 @@ examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-t
 
 ```sh
 npm run typecheck       # Strict TypeScript check against installed chord-lemmascript
-npm run test            # Core harness runtime, JSONL, gate, pinned-turn & regression tests (13 tests)
+npm run test            # Core harness runtime, JSONL, gate, pinned-turn & regression tests (17 tests)
 npm run example:demo    # Run offline live plugin agent harness demo
 npm run verify:dafny    # lsc gen-check + axiom-free check + Dafny (46 VCs, 0 errors)
 npm run verify:quint    # Emit/typecheck contracts + 500-trace Quint sim + 4 negative controls

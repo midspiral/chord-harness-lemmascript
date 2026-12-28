@@ -562,3 +562,95 @@ test("13. Priority-only reload chooses the same prompt as fresh installation", a
     cleanup();
   }
 });
+
+test("14. Disposal drains the pinned model response and permits a subsequent boot", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const entered = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const h = new ChordHarness({
+    defaultScript: [{ kind: "fn", async run() {
+      entered.resolve();
+      await finish.promise;
+      return { content: "finished", toolCalls: [] };
+    } }],
+  });
+  const p = { workspaceRoot: dir, sessionId: "s", model: "m", readOnly: true };
+  try {
+    assert.ok((await h.boot(p)).ok);
+    const store = h.snapshot().service("sessionStore");
+    const turn = h.runTurn("first");
+    await entered.promise;
+    const disposing = h.dispose();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.equal(store.closed, false);
+    finish.resolve();
+    const [result, shutdown] = await Promise.all([turn, disposing]);
+    assert.equal(result.finalContent, "finished");
+    assert.ok(shutdown.ok && store.closed);
+    assert.deepEqual(store.events().map(e => e.kind), ["turn_start", "user", "assistant", "turn_end"]);
+    assert.equal(h.inspectTurnState().turnPhase, "idle");
+    assert.ok((await h.boot(p)).ok);
+  } finally {
+    finish.resolve();
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("15. A reset already acquiring a new store excludes writes to the previous session", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const p = { workspaceRoot: dir, sessionId: "a", sessionFilePath: join(dir, "events.jsonl"), model: "m", readOnly: true };
+  const acquired = Promise.withResolvers<void>();
+  const h = new ChordHarness({ sessionObserver: {
+    onAcquire(_gen, id) { if (id === "b") acquired.resolve(); },
+  } });
+  try {
+    assert.ok((await h.boot(p)).ok);
+    const resetting = h.reloadProfile({ ...p, sessionId: "b" }, { allowSessionReset: true });
+    await acquired.promise;
+    assert.equal(h.snapshot().generation, 1);
+    const compact = (async () => h.compact("old summary"))();
+    const concurrent = h.runTurn("old");
+    await Promise.all([assert.rejects(concurrent, /reset/), assert.rejects(compact, /reset/)]);
+    assert.ok((await resetting).ok);
+    assert.equal((await h.runTurn("new")).turnId, 1);
+    const lines = readFileSync(p.sessionFilePath, "utf8").trim().split("\n");
+    assert.deepEqual(lines.map(s => JSON.parse(s).seq), [0, 1, 2, 3]);
+  } finally {
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("16. Failed session replacement leaves the original store usable", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const h = new ChordHarness({ sessionObserver: {
+    onAcquire(_gen, id) { if (id === "b") throw new Error("unavailable"); },
+  } });
+  const p = { workspaceRoot: dir, sessionId: "a", model: "m", readOnly: true };
+  try {
+    assert.ok((await h.boot(p)).ok);
+    const reset = await h.reloadProfile({ ...p, sessionId: "b" }, { allowSessionReset: true });
+    assert.equal(reset.stage, "acquire");
+    await h.runTurn("back on a");
+    h.compact("summary");
+    assert.equal(h.snapshot().service("sessionStore").sessionId, "a");
+  } finally {
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("17. Inspecting a turn does not expose mutable session events", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const h = new ChordHarness();
+  try {
+    assert.ok((await h.boot({ workspaceRoot: dir, sessionId: "a", model: "m", readOnly: true })).ok);
+    await h.runTurn("original");
+    h.inspectTurnState().log[1]!.content = "edited copy";
+    assert.equal(h.snapshot().service("sessionStore").deriveMessages()[0]!.content, "original");
+  } finally {
+    await h.dispose();
+    cleanup();
+  }
+});

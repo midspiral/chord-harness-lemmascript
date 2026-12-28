@@ -11,6 +11,7 @@ import {
   ChordHarness,
   GREEDY_INSERTION_PACKER,
   PRIORITY_BUDGET_PACKER,
+  promptSectionsSpace,
   type HarnessProfile,
   type PromptSectionSpec,
 } from "../src/index.ts";
@@ -139,6 +140,32 @@ test("A shared sectionId cannot turn one verified slot into two rendered section
     const prompt = h.assembleSystemPrompt(h.snapshot());
     assert.match(prompt, /## A\n/);
     assert.doesNotMatch(prompt, /## B\n/);
+  } finally {
+    await h.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("4. Dynamically acquired prompt sections cannot claim a different section's slot", async () => {
+  const admitted = await admitPromptPackerSpace(PRIORITY_BUDGET_PACKER, "test:dynamic", { lscPath: LSC_PATH });
+  assert.ok(admitted.ok, admitted.result.reason);
+  const dir = mkdtempSync(join(tmpdir(), "chord-dynamic-"));
+  const large = { sectionId: 1, title: "Large", content: "over budget", tokens: 100, budget: 10 };
+  const h = new ChordHarness({
+    verifiedPromptSpace: admitted.space,
+    extraModules: () => [{
+      id: "addon",
+      acquire: () => ({
+        contributions: [promptSectionsSpace, admitted.space].map(space => ({ space, priority: 0, payload: large })),
+      }),
+    }],
+  });
+  try {
+    assert.ok((await h.boot({
+      workspaceRoot: dir, sessionId: "s", model: "m", readOnly: true, promptTokenBudget: 10,
+      promptSections: [{ id: "main", priority: 2, sectionId: 1, title: "Small", content: "fits", tokens: 10 }],
+    })).ok);
+    assert.throws(() => h.assembleSystemPrompt(h.snapshot()), /Duplicate prompt sectionId/);
   } finally {
     await h.dispose();
     rmSync(dir, { recursive: true, force: true });

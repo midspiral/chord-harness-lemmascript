@@ -121,7 +121,7 @@ specs/harness.qnt                  Contract-linked multi-turn + live-reload + re
 specs/bug_*.qnt                    4 targeted negative controls (caught in both Quint sim & exhaustive TLC)
 test/harness.test.ts               17 core runtime, JSONL, gate, pinned-turn, slow-release, priority-reload & subagent tests
 test/mbt.test.ts                   Live `runQuintMBT` (60 traces, 660 steps, full event + disk observation, 0 mismatches)
-test/witness.test.ts               Real LemmaScript + Dafny prompt packer witness, duplicate sectionId & demo tests
+test/witness.test.ts               LemmaScript + Dafny prompt packer witness, duplicate sectionId & demo tests
 examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-turn live profile reload)
 ```
 
@@ -137,7 +137,7 @@ npm run verify:dafny    # lsc gen-check + axiom-free check + Dafny (46 VCs, 0 er
 npm run verify:quint    # Emit/typecheck contracts + 500-trace Quint sim + 4 negative controls
 npm run verify:tlc      # Exhaustive TLC (207,489 distinct states) + 4 TLC negative controls
 npm run test:mbt        # Live Quint MBT (60 traces, 660 steps against real ChordHarness)
-npm run test:witness    # Real LemmaScript + Dafny prompt packer witness & demo tests (4 tests)
+npm run test:witness    # LemmaScript + Dafny prompt packer witness & demo tests (4 tests)
 npm run verify          # Run typecheck, Dafny, Quint, core tests, live MBT & witness tests
 npm run verify:all      # Everything including exhaustive TLC
 ```

@@ -4,7 +4,7 @@
 
 A small, verified, **everything-is-a-plugin** AI agent harness inspired by [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness), built directly on [`chord-lemmascript`](https://github.com/midspiral/chord-lemmascript) (`github:midspiral/chord-lemmascript`) and verified with [LemmaScript](https://github.com/midspiral/LemmaScript), Dafny, Quint/TLC, and 100% runtime-observed live model-based testing.
 
-[Design](DESIGN.md) · [What Is Proved?](VERIFICATION.md)
+[Design](DESIGN.md) · [What Is Proved?](VERIFICATION.md) · [Retrospective](RETROSPECTIVE.md)
 
 ---
 

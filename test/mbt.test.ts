@@ -13,7 +13,7 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -27,6 +27,7 @@ import {
   type HarnessServices,
   type LlmAdapterService,
   type LlmResponse,
+  type SessionEvent,
   type TurnExecutionResult,
 } from "../src/index.ts";
 
@@ -59,7 +60,7 @@ interface ProjectedState {
   pinnedReadOnly: boolean;
   turnCount: number;
   stepsInTurn: number;
-  logKinds: string[];
+  log: SessionEvent[];
   derivedKinds: string[];
   attemptCount: number;
 }
@@ -85,9 +86,8 @@ function extractSpecState(s: Record<string, unknown>): ProjectedState {
     pinnedReadOnly: boolean;
     turnCount: number;
     stepsInTurn: number;
-    log: Array<{ kind: string }>;
+    log: SessionEvent[];
   };
-  const logKinds = st.log.map((e) => String(e.kind));
   return {
     activeWorldGen: Number(st.activeWorldGen),
     activeReadOnly: Boolean(st.activeReadOnly),
@@ -97,9 +97,9 @@ function extractSpecState(s: Record<string, unknown>): ProjectedState {
     pinnedReadOnly: Boolean(st.pinnedReadOnly),
     turnCount: Number(st.turnCount),
     stepsInTurn: Number(st.stepsInTurn),
-    logKinds,
+    log: st.log,
     derivedKinds: sliceCompactionKinds(st.log),
-    attemptCount: logKinds.filter((k) => k === "assistant_attempt").length,
+    attemptCount: st.log.filter((e) => e.kind === "assistant_attempt").length,
   };
 }
 
@@ -241,7 +241,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/harness.qnt against real as
               const toolName = access === "write" ? "write_file" : "read_file";
               const path = confined
                 ? access === "write"
-                  ? "out.txt"
+                  ? `out-${totalToolSteps}.txt`
                   : "hello.txt"
                 : "../escape.txt";
 
@@ -274,6 +274,21 @@ test("Live Quint MBT: 60 adversarial traces of specs/harness.qnt against real as
                 await pendingReloadDrain;
               } else {
                 await wait!.promise;
+              }
+              // Cross-check real filesystem effects with a fresh write target per step
+              const result = harness
+                .snapshot()
+                .service("sessionStore")
+                .events()
+                .findLast((e) => e.kind === "tool_result");
+              assert.ok(result);
+              const denied = result.content.startsWith("DENIED");
+              if (access === "write" && confined) {
+                const file = join(workDir, path);
+                assert.equal(existsSync(file), !denied);
+                if (!denied) assert.equal(readFileSync(file, "utf8"), "mbt");
+              } else if (access === "read" && !denied) {
+                assert.equal(result.content, "hello world");
               }
               return;
             }
@@ -322,8 +337,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/harness.qnt against real as
           const realEvents = store.events();
           const realDerived = store.deriveMessages();
 
-          // Cross-check kernel turnState log matches real SessionStore log identically!
-          assert.equal(realEvents.length, st.log.length, "Real SessionStore log length drifted from kernel");
+          assert.deepEqual(realEvents, st.log, "SessionStore and kernel event logs disagree");
           assert.equal(store.acquiredGen, st.sessionStoreGen, "SessionStore handle generation drifted");
 
           return {
@@ -335,7 +349,17 @@ test("Live Quint MBT: 60 adversarial traces of specs/harness.qnt against real as
             pinnedReadOnly: st.pinnedReadOnly,
             turnCount: st.turnCount,
             stepsInTurn: st.stepsInTurn,
-            logKinds: realEvents.map((e) => e.kind),
+            // Compare full SessionEvent records (abstracting only tool args & results to Quint vocabulary).
+            log: realEvents.map((e) => {
+              if (e.kind === "tool_call") {
+                const path = JSON.parse(e.content).path;
+                return { ...e, content: path === "../escape.txt" ? "escaped" : "confined" };
+              }
+              if (e.kind === "tool_result") {
+                return { ...e, content: e.content.startsWith("DENIED") ? "denied" : "executed" };
+              }
+              return e;
+            }),
             derivedKinds: realDerived.map((m) => m.kind),
             attemptCount: store.attemptCount(),
           };

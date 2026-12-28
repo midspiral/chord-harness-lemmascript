@@ -59,11 +59,12 @@ flowchart LR
 ```
 
 ### 3.1 Core Service Seams
-- **`session-store` (tied resource):** Owns the durable append-only event log (`turn/start`, `user/message`, `assistant/attempt`, `assistant/message`, `tool/call`, `tool/result`, `compaction`, `turn/end`). Stays **tied** across tool, prompt, guardrail, and model reloads so live conversations never lose state or close mid-session.
+- **`turn-policy` (World-pinned service):** Pure Chord service holding `{ readOnly, maxSteps, maxRetries }` directly on each immutable `World` snapshot so active turns and post-cutover turns read policy atomically from `world.service("turnPolicy")` without duplicated shadow state.
+- **`session-store` (tied resource):** Owns the single authoritative durable append-only event log (`turn/start`, `user/message`, `assistant/attempt`, `assistant/message`, `tool/call`, `tool/result`, `compaction`, `turn/end`). Stays **tied** across tool, prompt, guardrail, and model reloads so live conversations never lose state or close mid-session.
 - **`workspace-fs` (tied resource):** Owns workspace root identity and safe file operations (`read`, `list`, `write`, `grep`). Enforces lexical path confinement via the verified kernel plus runtime `realpath` symlink checks.
 - **`llm` (swappable provider):** Minimal request/response adapter interface. Ships with:
   - a deterministic scripted/mock adapter (for offline demos, tests, and live MBT with zero API keys), and
-  - an optional thin OpenAI/DeepSeek-compatible HTTP adapter (`DEEPSEEK_API_KEY` / `OPENAI_API_KEY`, zero npm dependencies via built-in `fetch`).
+  - an optional thin OpenAI/DeepSeek-compatible text-completion HTTP adapter (`DEEPSEEK_API_KEY` / `OPENAI_API_KEY`, zero npm dependencies via built-in `fetch`; HTTP tool-call wire formatting is out of scope for v0).
 - **`agent-loop`:** Runs multi-step turns (`model call -> guarded tool calls -> repeat until done or step cap`) inside `chord.run(world => ...)`.
 
 ### 3.2 Declarative Contribution Spaces
@@ -86,7 +87,7 @@ scope(
 )
 ```
 
-Because Chord folds merged `intercept` policies into canonical module fingerprints and enforces realm-exact wiring, a read-only subagent cannot accidentally inherit the parent's write-capable filesystem service or stale policy.
+Because Chord folds merged `intercept` policies into canonical module fingerprints and enforces realm-exact wiring, a read-only subagent cannot accidentally inherit the parent's write-capable filesystem service or stale policy. *(In v0, `"subagent:ro"` exposes the isolated read-only filesystem service; full subagent tool/turn dispatch is deferred.)*
 
 ---
 

@@ -395,8 +395,8 @@ lemma Theorem_Reload_PreservesPinnedTurnAndSession(
           st'.activeReadOnly == nextReadOnly &&
           st'.sessionStoreGen == st.sessionStoreGen &&
           st'.turnPhase == st.turnPhase &&
-          st'.pinnedTurnGen == st.pinnedTurnGen &&
-          st'.pinnedReadOnly == st.pinnedReadOnly &&
+          (st.turnPhase.running? ==> st'.pinnedTurnGen == st.pinnedTurnGen && st'.pinnedReadOnly == st.pinnedReadOnly) &&
+          (st.turnPhase.idle? ==> st'.pinnedTurnGen == 0 && !st'.pinnedReadOnly) &&
           st'.log == st.log &&
           deriveMessages(st'.log) == deriveMessages(st.log)
 {

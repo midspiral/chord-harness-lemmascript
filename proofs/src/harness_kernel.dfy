@@ -182,7 +182,7 @@ function authorizeToolCall(toolName: string, access: ToolAccessClass, hasPath: b
 
 function initialHarnessTurnState(initialWorldGen: int, initialReadOnly: bool, maxSteps: int): HarnessTurnState
 {
-  HarnessTurnState(initialWorldGen, initialReadOnly, initialWorldGen, TurnPhase.idle, 0, initialReadOnly, 0, 0, maxSteps, [])
+  HarnessTurnState(initialWorldGen, initialReadOnly, initialWorldGen, TurnPhase.idle, 0, false, 0, 0, maxSteps, [])
 }
 
 function canStartTurn(st: HarnessTurnState): bool
@@ -282,11 +282,11 @@ function stepCompactLog(st: HarnessTurnState, summary: string): HarnessTurnState
 function stepFinishTurn(st: HarnessTurnState): HarnessTurnState
   requires canFinishTurn(st)
 {
-  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, TurnPhase.idle, 0, st.activeReadOnly, st.turnCount, 0, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.turn_end, st.turnCount, st.pinnedTurnGen, "system", "", ""))
+  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, TurnPhase.idle, 0, false, st.turnCount, 0, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.turn_end, st.turnCount, st.pinnedTurnGen, "system", "", ""))
 }
 
 function stepApplyProfileReload(st: HarnessTurnState, nextGen: int, nextReadOnly: bool, nextSessionStoreGen: int): HarnessTurnState
   requires canApplyProfileReload(st, nextGen, nextSessionStoreGen)
 {
-  HarnessTurnState(nextGen, nextReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, st.stepsInTurn, st.maxSteps, st.log)
+  HarnessTurnState(nextGen, nextReadOnly, st.sessionStoreGen, st.turnPhase, (if st.turnPhase.running? then st.pinnedTurnGen else 0), (st.turnPhase.running? && st.pinnedReadOnly), st.turnCount, st.stepsInTurn, st.maxSteps, st.log)
 }

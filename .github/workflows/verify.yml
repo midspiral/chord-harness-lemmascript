@@ -27,7 +27,7 @@ jobs:
       typecheck: false
 
   # Job 2: Install chord-lemmascript from GitHub, typecheck, Quint + 4 negative controls,
-  # core runtime tests (7 tests), live MBT (60 traces), witness prompt packer (real Dafny) & demo.
+  # core runtime tests (13 tests), live MBT (60 traces), witness prompt packer (real Dafny) & demo.
   runtime:
     name: Typecheck, Quint, Core, MBT & Witness
     runs-on: ubuntu-24.04
@@ -84,7 +84,7 @@ jobs:
           npm run verify:quint
           git diff --exit-code -- src/harness_kernel.contracts.qnt
 
-      - name: Core runtime & integration tests (7 tests)
+      - name: Core runtime & integration tests (13 tests)
         working-directory: chord-harness-lemmascript
         run: npm run test
 
@@ -92,7 +92,7 @@ jobs:
         working-directory: chord-harness-lemmascript
         run: npm run test:mbt
 
-      - name: Proof-carrying prompt packer witness & demo tests (2 tests)
+      - name: Proof-carrying prompt packer witness & demo tests (3 tests)
         working-directory: chord-harness-lemmascript
         run: npm run test:witness
 
@@ -100,9 +100,9 @@ jobs:
         working-directory: chord-harness-lemmascript
         run: npm run example:demo
 
-  # Job 3: Exhaustive TLC model checking (234,707 distinct states, depth 12) + 4 TLC negative controls
+  # Job 3: Exhaustive TLC model checking (207,489 distinct states, depth 12) + 4 TLC negative controls
   tlc:
-    name: Exhaustive TLC (234,707 states)
+    name: Exhaustive TLC (207,489 states)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:

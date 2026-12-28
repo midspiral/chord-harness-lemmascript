@@ -87,6 +87,7 @@ export {
 
 export {
   ChordHarness,
+  createTurnPolicyModule,
   type HarnessOptions,
   type HarnessProfile,
   type HarnessServices,
@@ -94,4 +95,5 @@ export {
   type ReloadOptions,
   type TurnExecutionResult,
   type TurnHooks,
+  type TurnPolicyService,
 } from "./harness.ts";

@@ -99,10 +99,48 @@ test("Proof-Carrying Prompt Packer via chord-lemmascript/witness: rejects insert
 test("End-to-end live harness demo (`examples/live-harness-demo.ts`) succeeds", async () => {
   const out = await runLiveHarnessDemo();
   assert.equal(out.sessionAcquireCount, 1);
+  assert.equal(out.turn1PinnedGen, 1);
   assert.equal(out.turn1Attempts, 1);
   assert.equal(out.turn1Redacted, true);
+  assert.equal(out.turn1WriteAllowed, true);
+  assert.equal(out.turn2PinnedGen, 2);
   assert.equal(out.turn2WriteAllowed, false);
   assert.equal(out.unsafeReloadBlocked, true);
   assert.equal(out.subagentWriteBlocked, true);
   assert.equal(out.derivedHasNoAttempts, true);
+});
+
+test("A shared sectionId cannot turn one verified slot into two rendered sections", async () => {
+  const admitted = await admitPromptPackerSpace(PRIORITY_BUDGET_PACKER, "test:ids", { lscPath: LSC_PATH });
+  assert.ok(admitted.ok, admitted.result.reason);
+  const dir = mkdtempSync(join(tmpdir(), "chord-harness-ids-"));
+  const h = new ChordHarness({ verifiedPromptSpace: admitted.space });
+  try {
+    const sections = ["A", "B"].map((id, i) => ({
+      id,
+      sectionId: 1,
+      title: id,
+      content: id,
+      tokens: 40,
+      priority: 2 - i,
+    }));
+    const boot = await h.boot({
+      workspaceRoot: dir,
+      sessionId: "s",
+      model: "m",
+      readOnly: true,
+      promptTokenBudget: 50,
+      promptSections: sections,
+    });
+    if (!boot.ok) {
+      assert.match(boot.reason ?? "", /duplicate|sectionId|unique/i);
+      return;
+    }
+    const prompt = h.assembleSystemPrompt(h.snapshot());
+    assert.match(prompt, /## A\n/);
+    assert.doesNotMatch(prompt, /## B\n/);
+  } finally {
+    await h.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

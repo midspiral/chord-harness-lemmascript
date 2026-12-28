@@ -19,7 +19,7 @@ module bug_unauthorized_write {
         ...st,
         turnPhase: if (willClose) "idle" else "running",
         pinnedTurnGen: if (willClose) 0 else st.pinnedTurnGen,
-        pinnedReadOnly: if (willClose) st.activeReadOnly else st.pinnedReadOnly,
+        pinnedReadOnly: if (willClose) false else st.pinnedReadOnly,
         stepsInTurn: if (willClose) 0 else nextSteps,
         log: if (willClose) st.log.append(eAssist).append(eCall).append(eRes).append(eEnd)
              else st.log.append(eAssist).append(eCall).append(eRes),

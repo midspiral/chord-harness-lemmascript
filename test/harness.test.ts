@@ -383,3 +383,182 @@ test("7. Extra tool plugin override via DispatchSpace has zero [A, B] -> [B, A] 
     cleanup();
   }
 });
+
+test("8. Reloading maxSteps affects only subsequent turns", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const h = new ChordHarness({
+    defaultScript: [
+      { kind: "response", content: "listing", toolCalls: [{ id: "1", name: "list_dir", args: {} }] },
+      { kind: "response", content: "finished" },
+    ],
+  });
+  const p = { workspaceRoot: dir, sessionId: "s", model: "v1", readOnly: true, maxSteps: 2 };
+  const pinned = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    assert.ok((await h.boot(p)).ok);
+    const first = h.runTurn("list", {
+      afterPin() {
+        pinned.resolve();
+        return resume.promise;
+      },
+    });
+    await pinned.promise;
+    const reload = await h.reloadProfile({ ...p, model: "v2", maxSteps: 1 }, { waitForDrain: false });
+    resume.resolve();
+    const result = await first;
+    await reload.drained;
+    assert.ok(reload.ok);
+    assert.equal(result.finalContent, "finished");
+    assert.equal(result.steps, 2);
+    assert.equal((await h.runTurn("list")).steps, 1);
+  } finally {
+    resume.resolve();
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("9. A turn starting after cutover gets the new policy even during a slow release", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const retiring = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const h = new ChordHarness({
+    extraModules: (p) =>
+      p.model === "v1"
+        ? [
+            {
+              id: "slow-resource",
+              acquire: () => ({
+                release() {
+                  retiring.resolve();
+                  return release.promise;
+                },
+              }),
+            },
+          ]
+        : [],
+  });
+  try {
+    const p = { workspaceRoot: dir, sessionId: "s", model: "v1", readOnly: true };
+    assert.ok((await h.boot(p)).ok);
+    const reload = h.reloadProfile({ ...p, model: "v2", readOnly: false });
+    await retiring.promise;
+    assert.equal(h.snapshot().generation, 2);
+    const turn = h.runTurn("hello");
+    release.resolve();
+    const result = await turn;
+    assert.ok((await reload).ok);
+    assert.deepEqual([result.pinnedWorldGen, result.pinnedReadOnly], [2, false]);
+    assert.deepEqual(h.inspectTurnState().log, h.snapshot().service("sessionStore").events());
+  } finally {
+    release.resolve();
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("10. Rejected afterPin closes the turn and leaves the session usable", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const h = new ChordHarness();
+  try {
+    assert.ok((await h.boot({ workspaceRoot: dir, sessionId: "s", model: "m", readOnly: true })).ok);
+    await assert.rejects(
+      h.runTurn("first", {
+        afterPin: async () => {
+          throw new Error("cancelled");
+        },
+      }),
+      /cancelled/,
+    );
+    assert.equal(h.inspectTurnState().turnPhase, "idle");
+    assert.equal(h.snapshot().service("sessionStore").events().at(-1)?.kind, "turn_end");
+    await h.runTurn("next");
+  } finally {
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("11. JSONL restart continues the same turn sequence and restores the kernel history", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const p = { workspaceRoot: dir, sessionId: "s", sessionFilePath: join(dir, "s.jsonl"), model: "m", readOnly: true };
+  const old = new ChordHarness();
+  const next = new ChordHarness();
+  try {
+    assert.ok((await old.boot(p)).ok);
+    const first = await old.runTurn("first");
+    await old.dispose();
+    assert.ok((await next.boot(p)).ok);
+    const second = await next.runTurn("second");
+    assert.equal(second.turnId, first.turnId + 1);
+    assert.deepEqual(next.inspectTurnState().log, next.snapshot().service("sessionStore").events());
+  } finally {
+    await next.dispose();
+    cleanup();
+  }
+});
+
+test("12. Replacing a store during a pinned turn must not create duplicate JSONL sequence numbers", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const p = { workspaceRoot: dir, sessionId: "a", sessionFilePath: join(dir, "events.jsonl"), model: "m", readOnly: true };
+  const h = new ChordHarness();
+  const pinned = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  try {
+    assert.ok((await h.boot(p)).ok);
+    const first = h.runTurn("first", {
+      afterPin() {
+        pinned.resolve();
+        return resume.promise;
+      },
+    });
+    await pinned.promise;
+    const reload = await h.reloadProfile({ ...p, sessionId: "b" }, { allowSessionReset: true, waitForDrain: false });
+    resume.resolve();
+    await first;
+    await reload.drained;
+    if (!reload.ok) assert.equal(reload.stage, "gate");
+    await h.runTurn("second");
+    const seq = readFileSync(p.sessionFilePath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line).seq);
+    assert.deepEqual(
+      seq,
+      seq.map((_, i) => i),
+    );
+  } finally {
+    resume.resolve();
+    await h.dispose();
+    cleanup();
+  }
+});
+
+test("13. Priority-only reload chooses the same prompt as fresh installation", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const warm = new ChordHarness();
+  const cold = new ChordHarness();
+  const section = (id: string, sectionId: number, priority: number) => ({
+    id,
+    sectionId,
+    priority,
+    title: id,
+    content: id,
+    tokens: 10,
+  });
+  const p = { workspaceRoot: dir, sessionId: "s", model: "m", readOnly: true, promptTokenBudget: 10 };
+  const target = { ...p, promptSections: [section("A", 1, 1), section("B", 2, 2)] };
+  try {
+    assert.ok((await warm.boot({ ...p, promptSections: [section("A", 1, 2), section("B", 2, 1)] })).ok);
+    assert.ok((await warm.reloadProfile(target)).ok);
+    assert.ok((await cold.boot(target)).ok);
+    const expected = cold.assembleSystemPrompt(cold.snapshot());
+    assert.match(expected, /## B/);
+    assert.equal(warm.assembleSystemPrompt(warm.snapshot()), expected);
+  } finally {
+    await warm.dispose();
+    await cold.dispose();
+    cleanup();
+  }
+});

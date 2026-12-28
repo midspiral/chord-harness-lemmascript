@@ -293,7 +293,7 @@ export function initialHarnessTurnState(
     sessionStoreGen: initialWorldGen,
     turnPhase: "idle",
     pinnedTurnGen: 0,
-    pinnedReadOnly: initialReadOnly,
+    pinnedReadOnly: false,
     turnCount: 0,
     stepsInTurn: 0,
     maxSteps,
@@ -502,7 +502,7 @@ export function stepFinishTurn(st: HarnessTurnState): HarnessTurnState {
     sessionStoreGen: st.sessionStoreGen,
     turnPhase: "idle",
     pinnedTurnGen: 0,
-    pinnedReadOnly: st.activeReadOnly,
+    pinnedReadOnly: false,
     turnCount: st.turnCount,
     stepsInTurn: 0,
     maxSteps: st.maxSteps,
@@ -513,7 +513,7 @@ export function stepFinishTurn(st: HarnessTurnState): HarnessTurnState {
 /**
  * Apply a live profile reload to the harness state.
  * Updates `activeWorldGen` and `activeReadOnly` for FUTURE turns while preserving
- * `pinnedTurnGen`, `pinnedReadOnly`, `sessionStoreGen`, and the append-only `log`!
+ * any running turn's `pinnedTurnGen`, `pinnedReadOnly`, `sessionStoreGen`, and `log`!
  */
 export function stepApplyProfileReload(
   st: HarnessTurnState,
@@ -528,8 +528,8 @@ export function stepApplyProfileReload(
     activeReadOnly: nextReadOnly,
     sessionStoreGen: st.sessionStoreGen,
     turnPhase: st.turnPhase,
-    pinnedTurnGen: st.pinnedTurnGen,
-    pinnedReadOnly: st.pinnedReadOnly,
+    pinnedTurnGen: st.turnPhase === "running" ? st.pinnedTurnGen : 0,
+    pinnedReadOnly: st.turnPhase === "running" ? st.pinnedReadOnly : false,
     turnCount: st.turnCount,
     stepsInTurn: st.stepsInTurn,
     maxSteps: st.maxSteps,

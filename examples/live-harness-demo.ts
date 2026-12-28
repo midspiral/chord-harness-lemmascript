@@ -5,15 +5,21 @@
  * directly from GitHub (`github:midspiral/chord-lemmascript`).
  *
  * Demonstrates:
- *   1. Booting a declarative profile (`session-store`, `workspace-fs`, `llm`, tools, guardrails, hooks, isolated read-only subagent).
- *   2. Multi-step tool turn with a simulated transient model failure (durably logged as `assistant_attempt`, never leaked into `deriveMessages()`), plus secret redaction via `toolHooksSpace`.
- *   3. Live profile reload toggling `readOnly: true` & swapping model adapter while keeping `session-store` TIED (0 reconnects).
- *   4. Pre-acquire admission gate rejecting an unsafe reload that drops `guard:workspace-confinement`.
- *   5. Isolated read-only subagent realm (`scope({ isolate: ["workspaceFs"], realm: "subagent:ro" })`).
- *   6. Compaction barrier & clean reverse-topological `dispose()`.
+ *   1. Booting a declarative profile (`session-store`, `workspace-fs`, `turn-policy`, `llm`,
+ *      tools, guardrails, hooks, isolated read-only subagent realm).
+ *   2. Mid-turn live profile reload: while Turn 1 is actively pinned on Gen 1 (`readOnly: false`),
+ *      the host cuts over to Gen 2 (`deepseek-v2`, `readOnly: true`, `waitForDrain: false`),
+ *      keeping `session-store` & `workspace-fs` TIED (0 reconnects).
+ *   3. Turn 1 finishes on its pinned Gen 1 snapshot: retries a transient 503 (`assistant_attempt`
+ *      durably logged, never leaked into `deriveMessages()`), reads `notes.txt` with secret
+ *      redaction, and writes `summary.txt`.
+ *   4. Turn 2 runs on Gen 2 (`readOnly: true`): `write_file` is monotonically denied.
+ *   5. Pre-acquire admission gate rejects an unsafe reload that drops `guard:workspace-confinement`.
+ *   6. Isolated read-only subagent realm (`scope({ isolate: ["workspaceFs"], realm: "subagent:ro" })`),
+ *      compaction barrier, and clean reverse-topological `dispose()`.
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -48,18 +54,21 @@ export async function runLiveHarnessDemo() {
               { kind: "error", message: "transient upstream 503" },
               {
                 kind: "response",
-                content: "Reading notes.txt",
-                toolCalls: [{ id: "tc1", name: "read_file", args: { path: "notes.txt" } }],
+                content: "Reading notes.txt and writing summary.txt",
+                toolCalls: [
+                  { id: "tc1", name: "read_file", args: { path: "notes.txt" } },
+                  { id: "tc2", name: "write_file", args: { path: "summary.txt", content: "status: green" } },
+                ],
               },
-              { kind: "response", content: "Read notes.txt safely (secret redacted)." },
+              { kind: "response", content: "Finished on pinned Gen 1 (secret redacted, summary written)." },
             ]
           : [
               {
                 kind: "response",
-                content: "Attempting write in read-only mode",
-                toolCalls: [{ id: "tc2", name: "write_file", args: { path: "notes.txt", content: "overwrite" } }],
+                content: "Attempting write on Gen 2 (read-only)",
+                toolCalls: [{ id: "tc3", name: "write_file", args: { path: "notes.txt", content: "overwrite" } }],
               },
-              { kind: "response", content: "Write was blocked by read-only guardrail." },
+              { kind: "response", content: "Write was blocked by Gen 2 read-only guardrail." },
             ],
         undefined,
         profile.model,
@@ -80,32 +89,53 @@ export async function runLiveHarnessDemo() {
     const bootRes = await harness.boot(profileV1);
     if (!bootRes.ok) throw new Error(`Boot failed: ${bootRes.reason}`);
 
-    // 1. Multi-step turn with transient failure retry + secret redaction
-    const turn1 = await harness.runTurn("Summarize notes.txt");
+    // 1. Start Turn 1 pinned on Gen 1 (readOnly=false) and pause right after pinning
+    const turn1Pinned = Promise.withResolvers<void>();
+    const resumeTurn1 = Promise.withResolvers<void>();
+    const turn1Promise = harness.runTurn("Summarize notes.txt into summary.txt", {
+      afterPin() {
+        turn1Pinned.resolve();
+        return resumeTurn1.promise;
+      },
+    });
+    await turn1Pinned.promise;
+
+    // 2. Mid-turn live profile reload (outside chord.run()): cut over to Gen 2 (readOnly=true)
+    //    while Turn 1 is still pinned on Gen 1; session-store and workspace-fs stay TIED!
+    const reloadRes = await harness.reloadProfile(
+      {
+        ...profileV1,
+        model: "deepseek-v2",
+        readOnly: true,
+      },
+      { waitForDrain: false },
+    );
+    if (!reloadRes.ok) throw new Error(`Reload failed: ${reloadRes.reason}`);
+
+    // 3. Resume Turn 1: finishes cleanly on its pinned Gen 1 snapshot (writable!)
+    resumeTurn1.resolve();
+    const turn1 = await turn1Promise;
+    await reloadRes.drained;
+
     const turn1Redacted =
       turn1.toolCallsExecuted[0]!.output.includes("[REDACTED]") &&
       !turn1.toolCallsExecuted[0]!.output.includes("SECRET_demo_98765");
+    const turn1WriteAllowed =
+      turn1.toolCallsExecuted[1]!.allowed &&
+      readFileSync(join(workspaceRoot, "summary.txt"), "utf8") === "status: green";
 
-    // 2. Live profile reload: switch to readOnly=true + deepseek-v2; session-store stays TIED!
-    const reloadRes = await harness.reloadProfile({
-      ...profileV1,
-      model: "deepseek-v2",
-      readOnly: true,
-    });
-    if (!reloadRes.ok) throw new Error(`Reload failed: ${reloadRes.reason}`);
-
-    // 3. Turn 2 on Gen 2 (readOnly=true): write_file is denied monotonically!
+    // 4. Turn 2 runs on Gen 2 (readOnly=true): write_file is denied monotonically!
     const turn2 = await harness.runTurn("Update notes.txt");
     const turn2WriteAllowed = turn2.toolCallsExecuted[0]!.allowed;
 
-    // 4. Admission gate rejects dropping mandatory confinement guard BEFORE acquire
+    // 5. Admission gate rejects dropping mandatory confinement guard BEFORE acquire
     const unsafeMods = harness
       .buildProfileModules(profileV1)
       .filter((m) => m.id !== "guard:workspace-confinement");
     const blockedRes = await harness.reloadProfile(profileV1, { rawModulesOverride: unsafeMods });
     const unsafeReloadBlocked = !blockedRes.ok && blockedRes.stage === "gate";
 
-    // 5. Isolated read-only subagent realm cannot write
+    // 6. Isolated read-only subagent realm cannot write
     let subagentWriteBlocked = false;
     try {
       harness.subagentFs().writeFile("sub.txt", "nope");
@@ -113,7 +143,7 @@ export async function runLiveHarnessDemo() {
       subagentWriteBlocked = true;
     }
 
-    // 6. Session log check + compaction
+    // 7. Session log check + compaction
     const store = harness.snapshot().service("sessionStore");
     const derivedHasNoAttempts = !store.deriveMessages().some((m) => m.kind === "assistant_attempt");
     harness.compact("Demo session compacted.");
@@ -122,8 +152,11 @@ export async function runLiveHarnessDemo() {
       sessionAcquireCount,
       reloadRetained: reloadRes.retained,
       reloadAcquired: reloadRes.acquired,
+      turn1PinnedGen: turn1.pinnedWorldGen,
       turn1Attempts: turn1.attempts,
       turn1Redacted,
+      turn1WriteAllowed,
+      turn2PinnedGen: turn2.pinnedWorldGen,
       turn2WriteAllowed,
       turn2ToolOutput: turn2.toolCallsExecuted[0]!.output,
       unsafeReloadBlocked,
@@ -143,11 +176,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     .then((out) => {
       console.log("=== chord-harness-lemmascript — Live Plugin Agent Harness Demo ===\n");
       console.log("Session store acquires (tied!):", out.sessionAcquireCount);
-      console.log("Live reload retained          :", out.reloadRetained);
-      console.log("Live reload acquired          :", out.reloadAcquired);
-      console.log("Turn 1 retry attempts logged  :", out.turn1Attempts);
-      console.log("Turn 1 secret redacted        :", out.turn1Redacted);
-      console.log("Turn 2 read-only write output :", out.turn2ToolOutput);
+      console.log("Mid-turn reload retained      :", out.reloadRetained);
+      console.log("Mid-turn reload acquired      :", out.reloadAcquired);
+      console.log("Turn 1 pinned gen / write ok  :", `gen=${out.turn1PinnedGen}, writeAllowed=${out.turn1WriteAllowed}, retries=${out.turn1Attempts}, redacted=${out.turn1Redacted}`);
+      console.log("Turn 2 pinned gen / read-only :", `gen=${out.turn2PinnedGen}, output=${out.turn2ToolOutput}`);
       console.log("Unsafe reload blocked by gate :", out.unsafeReloadBlocked, `(${out.unsafeReloadReason})`);
       console.log("Subagent realm write blocked  :", out.subagentWriteBlocked);
       console.log("Derived history attempt-free  :", out.derivedHasNoAttempts);

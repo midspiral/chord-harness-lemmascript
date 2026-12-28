@@ -34,6 +34,7 @@ export interface SessionStoreService {
   readonly acquiredGen: number;
   readonly closed: boolean;
   events(): readonly SessionEvent[];
+  maxTurnId(): number;
   deriveMessages(): readonly ModelMessage[];
   attemptCount(): number;
   append(
@@ -94,6 +95,13 @@ export function createSessionStoreModule<Services extends { sessionStore: Sessio
         },
         events() {
           return log;
+        },
+        maxTurnId() {
+          let max = 0;
+          for (const ev of log) {
+            if (ev.turnId > max) max = ev.turnId;
+          }
+          return max;
         },
         deriveMessages() {
           return deriveMessages(log);

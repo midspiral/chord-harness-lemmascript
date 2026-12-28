@@ -101,7 +101,7 @@ reload.retained; // includes "session-store" and "workspace-fs"
 await harness.dispose();
 ```
 
-For real API calls, swap `llmModuleFactory` to `createOpenAICompatibleLlmModule({ model: "deepseek-chat", baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" })`. *(Note: the built-in HTTP adapter currently performs text-only completions and does not yet wire tool-call schemas/responses over HTTP.)*
+For real API calls, swap `llmModuleFactory` to `(profile) => createOpenAICompatibleLlmModule({ model: profile.model, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" })`. *(Note: the built-in HTTP adapter currently performs text-only completions and does not yet wire tool-call schemas/responses over HTTP.)*
 
 ---
 
@@ -137,7 +137,7 @@ npm run verify:dafny    # lsc gen-check + axiom-free check + Dafny (46 VCs, 0 er
 npm run verify:quint    # Emit/typecheck contracts + 500-trace Quint sim + 4 negative controls
 npm run verify:tlc      # Exhaustive TLC (207,489 distinct states) + 4 TLC negative controls
 npm run test:mbt        # Live Quint MBT (60 traces, 660 steps against real ChordHarness)
-npm run test:witness    # Real LemmaScript + Dafny prompt packer witness & demo tests
+npm run test:witness    # Real LemmaScript + Dafny prompt packer witness & demo tests (4 tests)
 npm run verify          # Run typecheck, Dafny, Quint, core tests, live MBT & witness tests
 npm run verify:all      # Everything including exhaustive TLC
 ```

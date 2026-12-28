@@ -20,6 +20,7 @@
     "test:mbt": "node scripts/verify.mjs mbt",
     "test:witness": "node scripts/verify.mjs witness",
     "example:demo": "node examples/live-harness-demo.ts",
+    "cli": "node src/cli.ts",
     "verify": "node scripts/verify.mjs all",
     "verify:all": "node scripts/verify.mjs all-tlc"
   }

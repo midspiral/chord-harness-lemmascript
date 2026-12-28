@@ -44,6 +44,7 @@ export interface SessionStoreService {
     role: string,
     content: string,
     toolName?: string,
+    toolCallId?: string,
   ): SessionEvent;
 }
 
@@ -52,6 +53,17 @@ export interface SessionLifecycleObserver {
   onRelease?(gen: number, sessionId: string): void;
 }
 
+const VALID_EVENT_KINDS: ReadonlySet<string> = new Set<SessionEventKind>([
+  "turn_start",
+  "user",
+  "assistant",
+  "assistant_attempt",
+  "tool_call",
+  "tool_result",
+  "compaction",
+  "turn_end",
+]);
+
 function loadJsonlEvents(filePath: string): SessionEvent[] {
   if (!existsSync(filePath)) return [];
   const raw = readFileSync(filePath, "utf8").trim();
@@ -59,11 +71,23 @@ function loadJsonlEvents(filePath: string): SessionEvent[] {
   const lines = raw.split("\n");
   const events: SessionEvent[] = [];
   for (let i = 0; i < lines.length; i++) {
-    const parsed = JSON.parse(lines[i]!) as SessionEvent;
+    const parsed = JSON.parse(lines[i]!) as Partial<SessionEvent>;
     if (parsed.seq !== i) {
       throw new Error(`Corrupt JSONL session log at ${filePath}:${i + 1} (expected seq ${i}, got ${parsed.seq})`);
     }
-    events.push(parsed);
+    if (typeof parsed.kind !== "string" || !VALID_EVENT_KINDS.has(parsed.kind)) {
+      throw new Error(`Corrupt JSONL session log at ${filePath}:${i + 1} (invalid kind ${JSON.stringify(parsed.kind)})`);
+    }
+    events.push({
+      seq: parsed.seq,
+      kind: parsed.kind as SessionEventKind,
+      turnId: parsed.turnId ?? 0,
+      worldGen: parsed.worldGen ?? 0,
+      role: parsed.role ?? "",
+      content: parsed.content ?? "",
+      toolName: parsed.toolName ?? "",
+      toolCallId: typeof parsed.toolCallId === "string" ? parsed.toolCallId : "",
+    });
   }
   return events;
 }
@@ -109,11 +133,11 @@ export function createSessionStoreModule<Services extends { sessionStore: Sessio
         attemptCount() {
           return countAttempts(log);
         },
-        append(kind, turnId, worldGen, role, content, toolName = "") {
+        append(kind, turnId, worldGen, role, content, toolName = "", toolCallId = "") {
           if (isClosed) {
             throw new Error(`SessionStore "${cfg.sessionId}" (gen ${ctx.generation}) is closed`);
           }
-          log = appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName);
+          log = appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName, toolCallId);
           const ev = log[log.length - 1]!;
           if (cfg.filePath) {
             appendFileSync(cfg.filePath, `${JSON.stringify(ev)}\n`, "utf8");

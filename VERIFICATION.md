@@ -6,7 +6,7 @@
 
 ## 1. Unbounded Dafny Proofs (`proofs/src/harness_kernel.dfy` & `proofs/harness_laws.dfy`)
 
-Verified by `npm run verify:dafny` and `./check-extra.sh` (**46 verified, 0 errors, 0 `assume`, 0 axioms**; `lsc gen-check` enforces additions-only correspondence with [`src/harness_kernel.ts`](src/harness_kernel.ts), and [`proofs/src/harness_kernel.dfy.gen`](proofs/src/harness_kernel.dfy.gen) is checked in and drift-checked in CI):
+Verified by `npm run verify:dafny` and `./check-extra.sh` (**52 verified, 0 errors, 0 `assume`, 0 axioms**; `lsc gen-check` enforces additions-only correspondence with [`src/harness_kernel.ts`](src/harness_kernel.ts), and [`proofs/src/harness_kernel.dfy.gen`](proofs/src/harness_kernel.dfy.gen) is checked in and drift-checked in CI):
 
 | Property | Dafny Theorem (`proofs/harness_laws.dfy`) | What It Guarantees (Unbounded) |
 |---|---|---|
@@ -18,6 +18,7 @@ Verified by `npm run verify:dafny` and `./check-extra.sh` (**46 verified, 0 erro
 | **Reload Continuity & Pin Isolation** | `Theorem_Reload_PreservesPinnedTurnAndSession` | The reference transition `stepApplyProfileReload` preserves the running turn’s pin and the tied store’s generation and history. The runtime uses Chord cutover. Live MBT compares the observed transition to Quint with a fixed step limit. |
 | **Attempt Step History Preservation** | `Theorem_AttemptStep_NeverChangesDerivedHistory` | `stepRecordModelAttempt` increments `countAttempts` by 1 while leaving `deriveMessages`, `pinnedTurnGen`, `pinnedReadOnly`, `stepsInTurn`, and `sessionStoreGen` unchanged. |
 | **Pinned Tool Step Safety** | `Theorem_ToolStep_RespectsPinnedPolicy` | `canExecuteToolStep` enforces an active running turn, non-denied verdict, confined path, and zero `"write"` execution under `pinnedReadOnly`. |
+| **Tool-Call Pairing Integrity** | `Theorem_DeriveMessages_ToolCallPairingPreserved` | Every kernel transition (`stepStartTurn`, `stepRecordModelAttempt`, `stepRecordModelSuccess`, `stepRecordToolOutcome` with non-empty `toolCallId`, `stepCompactLog`, `stepFinishTurn`, `stepApplyProfileReload`) preserves `areToolCallsPaired(deriveMessages(log))` — guaranteeing adjacent `(tool_call, tool_result)` pairs with matching non-empty `toolCallId` & `toolName` and zero orphaned `tool_result`s across retries and compactions. |
 
 ---
 
@@ -38,26 +39,27 @@ Admitted at runtime through Chord's unmodified `DEFAULT_SPACE_OBLIGATION_DFY` (`
 
 | Check | Result |
 |---|---|
-| `specs/harness.qnt` (`Safety` = 5 invariants) | **257,103 states generated / 207,489 distinct states**, depth 12, **0 errors** (4s) |
+| `specs/harness.qnt` (`Safety` = 6 invariants) | **257,103 states generated / 207,489 distinct states**, depth 12, **0 errors** (4s) |
 | `specs/bug_attempt_leak.qnt` (treats `assistant_attempt` as visible) | **Caught** (`LeakyNoAttemptLeakInv` violated in both Quint sim & TLC) |
 | `specs/bug_unauthorized_write.qnt` (ignores `pinnedReadOnly` on write) | **Caught** (`NoUnauthorizedMutationInv` violated in both Quint sim & TLC) |
 | `specs/bug_turn_gen_drift.qnt` (stamps `activeWorldGen` mid-turn) | **Caught** (`TurnSnapshotConsistencyInv` violated in both Quint sim & TLC) |
 | `specs/bug_session_reset.qnt` (live reload resets tied `session-store`) | **Caught** (`SessionContinuityInv` violated in both Quint sim & TLC) |
+| `specs/bug_orphan_tool_result.qnt` (logs `tool_result` without paired `tool_call`) | **Caught** (`ToolCallPairingInv` violated in both Quint sim & TLC) |
 
 ---
 
 ## 4. Live Model-Based Testing & Runtime Suites
 
-- **Live MBT ([`test/mbt.test.ts`](test/mbt.test.ts)):** `runQuintMBT` replays **60 adversarial traces (660 steps)** directly against a real async `ChordHarness` running on top of `chord-lemmascript` installed from GitHub — exercising 120 turns, 120 live profile reloads, 88 model retry attempts, 140 guarded tool steps on fresh per-step temp files (`out-<step>.txt`), and 60 compactions. Every step compares the **full `SessionEvent` record log** (`seq`, `kind`, `turnId`, `worldGen`, `role`, `toolName`, and abstracted `content` `"confined"`/`"escaped"` & `"executed"`/`"denied"`) against `specs/harness.qnt` and cross-checks real filesystem writes/reads on disk — **0 mismatches** and zero driver shadow state.
-- **Core Runtime Suite ([`test/harness.test.ts`](test/harness.test.ts)):** 17 tests covering verified lexical path confinement & authorization, multi-step tool turns + secret redaction + retry isolation + compaction, tied `session-store` + durable JSONL persistence & reload, pre-acquire admission gate blocking unsafe reloads, mid-turn live reload preserving pinned Gen 1 writability while Gen 2 enforces read-only, real OS symlink escape blocking + isolated `"subagent:ro"` `scope()` realm, zero `[A, B] -> [B, A]` tool override drift, and 6 single-source-of-truth & concurrency regressions (reloading `maxSteps` mid-turn, post-cutover turn during slow resource release, rejected `afterPin` cleanup, JSONL restart turn-ID & history continuity, blocking `session-store` reset during a pinned turn, and priority-only prompt section reload equivalence). Further cases cover disposal during a turn, replacement in progress, failed replacement and isolated inspection snapshots.
+- **Live MBT ([`test/mbt.test.ts`](test/mbt.test.ts)):** `runQuintMBT` replays **60 adversarial traces (660 steps)** directly against a real async `ChordHarness` running on top of `chord-lemmascript` installed from GitHub — exercising 120 turns, 120 live profile reloads, 88 model retry attempts, 140 guarded tool steps on fresh per-step temp files (`out-<step>.txt`), and 60 compactions. Every step compares the **full `SessionEvent` record log** (`seq`, `kind`, `turnId`, `worldGen`, `role`, `toolName`, exact `toolCallId`, and abstracted `content` `"confined"`/`"escaped"` & `"executed"`/`"denied"`) against `specs/harness.qnt`, asserts `areToolCallsPaired`, and cross-checks real filesystem writes/reads on disk — **0 mismatches** and zero driver shadow state.
+- **Core, HTTP & CLI Runtime Suites ([`test/harness.test.ts`](test/harness.test.ts), [`test/http_cli.test.ts`](test/http_cli.test.ts)):** 21 tests covering verified lexical path confinement & authorization, multi-step tool turns + secret redaction + retry isolation + compaction, tied `session-store` + durable JSONL persistence & reload, pre-acquire admission gate blocking unsafe reloads, mid-turn live reload preserving pinned Gen 1 writability while Gen 2 enforces read-only, real OS symlink escape blocking (including `grep_files`) + isolated `"subagent:ro"` `scope()` realm, zero `[A, B] -> [B, A]` tool override drift, concurrency/disposal/reset/snapshot regressions, local `node:http` OpenAI/DeepSeek function tool-calling (schemas, multi-tool `tool_call_id` replay across JSONL restarts, malformed tool JSON, tool execution error capture, compaction folding), and interactive CLI live reloads (`/ro`, `/model`, `/deny`, `/allow`, `/compact`, JSONL resume).
 - **Witness & Demo Suite ([`test/witness.test.ts`](test/witness.test.ts)):** 4 tests verifying LemmaScript + Dafny rejection of `GREEDY_INSERTION_PACKER`, live admission/execution of `PRIORITY_BUDGET_PACKER`, duplicate `sectionId` rejection for static contributions at admission and for acquired contributions during verified prompt assembly, and [`examples/live-harness-demo.ts`](examples/live-harness-demo.ts) end-to-end (including mid-turn live reload).
 
 ---
 
 ## 5. Trusted Computing Base (TCB) & Scope Limitations
 
-1. **OS filesystem symlinks & race conditions (TOCTOU):** Dafny proves *lexical* path confinement (`isPathConfined`). Preventing symlink escapes on a real filesystem relies on runtime `fs.realpathSync` checks in [`src/tools.ts`](src/tools.ts) (tested empirically in Test 6, not modeled in Dafny), and OS-level concurrent filesystem races outside the harness process are out of scope.
+1. **OS filesystem symlinks & race conditions (TOCTOU):** Dafny proves *lexical* path confinement (`isPathConfined`). Preventing symlink escapes on a real filesystem relies on runtime `fs.realpathSync` checks in [`src/tools.ts`](src/tools.ts) (tested empirically in Tests 6 and 20, not modeled in Dafny), and OS-level concurrent filesystem races outside the harness process are out of scope.
 2. **Upstream composition runtime (`chord-lemmascript`):** Control-plane guarantees (wiring, tied-note retention, folds, RCU cutover) are proved in [`midspiral/chord-lemmascript`](https://github.com/midspiral/chord-lemmascript).
-3. **Async orchestration, external HTTP adapter & subagent scope:** The runtime persists events from the kernel transitions. Live MBT exercises the async loop with a scripted model. Runtime tests cover JSONL persistence and reset. The optional text-only HTTP adapter is outside this coverage. The `"subagent:ro"` realm currently exposes an isolated read-only filesystem service rather than full subagent tool/turn dispatch.
+3. **Async orchestration, HTTP wire serialization & subagent scope:** The runtime persists events from the kernel transitions. Live MBT exercises the async loop with a scripted model. Runtime tests cover JSONL persistence, reset, local mock HTTP OpenAI/DeepSeek function tool calling (`serializeOpenAIMessages` / `parseOpenAIToolCalls`), and the interactive CLI. Live third-party API calls sit outside automated CI. The `"subagent:ro"` realm currently exposes an isolated read-only filesystem service rather than full subagent tool/turn dispatch.
 4. **LemmaScript translation assumptions:** See [LemmaScript `MODEL.md`](https://github.com/midspiral/LemmaScript/blob/main/MODEL.md) for value-model boundaries (unbounded `int` vs. IEEE-754 `number`, immutable sequences).
 5. **Verification tooling:** Dafny, Z3, Quint, Apalache, TLC, and `chord-lemmascript/witness` static audits.

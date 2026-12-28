@@ -1,7 +1,9 @@
 export {
   appendSessionEvent,
+  areToolCallsPaired,
   authorizeToolCall,
   canApplyProfileReload,
+  canCompactLog,
   canExecuteToolStep,
   canFinishTurn,
   canRecordModelAttempt,
@@ -77,11 +79,17 @@ export {
 export {
   createOpenAICompatibleLlmModule,
   createScriptedLlmModule,
+  DEFAULT_TOOL_PARAMETERS,
+  parseOpenAIToolCalls,
+  serializeOpenAIMessages,
   type HttpLlmConfig,
   type LlmAdapterService,
   type LlmRequest,
   type LlmResponse,
   type LlmToolSchema,
+  type OpenAIChatMessage,
+  type OpenAIToolCall,
+  type OpenAIToolDefinition,
   type ScriptedStep,
 } from "./llm.ts";
 

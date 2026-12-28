@@ -16,9 +16,9 @@ env:
   QUINT_VERSION: 0.32.0
 
 jobs:
-  # Job 1: Standard Midspiral LemmaScript + Dafny reusable workflow (46 VCs)
+  # Job 1: Standard Midspiral LemmaScript + Dafny reusable workflow (52 VCs)
   dafny:
-    name: Dafny Proofs (46 VCs)
+    name: Dafny Proofs (52 VCs)
     uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
     with:
       backend: dafny
@@ -26,8 +26,8 @@ jobs:
       ls-ref: main
       typecheck: false
 
-  # Job 2: Install chord-lemmascript from GitHub, typecheck, Quint + 4 negative controls,
-  # core runtime tests (17 tests), live MBT (60 traces), witness prompt packer (Dafny) & demo.
+  # Job 2: Install chord-lemmascript from GitHub, typecheck, Quint + 5 negative controls,
+  # core + HTTP + CLI tests (21 tests), live MBT (60 traces), witness prompt packer (Dafny) & demo.
   runtime:
     name: Typecheck, Quint, Core, MBT & Witness
     runs-on: ubuntu-24.04
@@ -78,13 +78,13 @@ jobs:
         working-directory: chord-harness-lemmascript
         run: npm run typecheck
 
-      - name: Quint contracts, simulation, and 4 negative controls
+      - name: Quint contracts, simulation, and 5 negative controls
         working-directory: chord-harness-lemmascript
         run: |
           npm run verify:quint
           git diff --exit-code -- src/harness_kernel.contracts.qnt
 
-      - name: Core runtime & integration tests (17 tests)
+      - name: Core, HTTP tool-calling & CLI tests (21 tests)
         working-directory: chord-harness-lemmascript
         run: npm run test
 
@@ -100,7 +100,7 @@ jobs:
         working-directory: chord-harness-lemmascript
         run: npm run example:demo
 
-  # Job 3: Exhaustive TLC model checking (207,489 distinct states, depth 12) + 4 TLC negative controls
+  # Job 3: Exhaustive TLC model checking (207,489 distinct states, depth 12) + 5 TLC negative controls
   tlc:
     name: Exhaustive TLC (207,489 states)
     runs-on: ubuntu-24.04
@@ -135,6 +135,6 @@ jobs:
           npm --prefix lemmascript-quint run build
           npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
 
-      - name: Run exhaustive TLC model checking + 4 TLC negative controls
+      - name: Run exhaustive TLC model checking + 5 TLC negative controls
         working-directory: chord-harness-lemmascript
         run: npm run verify:tlc

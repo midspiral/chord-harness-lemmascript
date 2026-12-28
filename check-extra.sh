@@ -7,5 +7,5 @@ if sed 's|//.*||' proofs/src/harness_kernel.dfy proofs/harness_laws.dfy | grep -
   exit 1
 fi
 
-# Verify full harness domain laws (46 VCs across harness_kernel.dfy + harness_laws.dfy)
+# Verify full harness domain laws (52 VCs across harness_kernel.dfy + harness_laws.dfy)
 dafny verify --verify-included-files proofs/harness_laws.dfy

@@ -165,18 +165,19 @@ lemma Theorem_DeriveMessages_NoAttemptLeak(
   worldGen: int,
   role: string,
   content: string,
-  toolName: string
+  toolName: string,
+  toolCallId: string
 )
   ensures forall m :: m in deriveMessages(log) ==>
     isModelVisibleKind(m.kind) &&
     !m.kind.assistant_attempt? &&
     !m.kind.turn_start? &&
     !m.kind.turn_end?
-  ensures deriveMessages(appendSessionEvent(log, assistant_attempt, turnId, worldGen, role, content, toolName)) ==
+  ensures deriveMessages(appendSessionEvent(log, assistant_attempt, turnId, worldGen, role, content, toolName, toolCallId)) ==
           deriveMessages(log)
 {
   Lemma_ProjectVisible_OnlyVisible(sliceFromLatestCompaction(log));
-  var ev := SessionEvent(|log|, assistant_attempt, turnId, worldGen, role, content, toolName);
+  var ev := SessionEvent(|log|, assistant_attempt, turnId, worldGen, role, content, toolName, toolCallId);
   Lemma_SliceCompaction_AppendNonCompaction(log, ev);
   Lemma_ProjectVisible_Concat(sliceFromLatestCompaction(log), [ev]);
   assert projectVisibleMessages([ev]) == [];
@@ -196,7 +197,7 @@ lemma Theorem_DeriveMessages_CompactionBarrier(
 )
   requires comp.kind.compaction?
   requires !hasCompaction(tail)
-  ensures var compMsg := ModelMessage(comp.seq_, comp.kind, comp.role, comp.content, comp.toolName);
+  ensures var compMsg := ModelMessage(comp.seq_, comp.kind, comp.role, comp.content, comp.toolName, comp.toolCallId);
           deriveMessages(prefix + [comp]) == [compMsg] &&
           deriveMessages(prefix + [comp] + tail) == [compMsg] + projectVisibleMessages(tail)
 {
@@ -205,7 +206,7 @@ lemma Theorem_DeriveMessages_CompactionBarrier(
   assert [comp] + [] == [comp];
   assert ([comp])[0] == comp && ([comp])[1..] == [];
   assert projectVisibleMessages([]) == [];
-  assert projectVisibleMessages([comp]) == [ModelMessage(comp.seq_, comp.kind, comp.role, comp.content, comp.toolName)];
+  assert projectVisibleMessages([comp]) == [ModelMessage(comp.seq_, comp.kind, comp.role, comp.content, comp.toolName, comp.toolCallId)];
   Lemma_SliceCompaction_AtCompaction(prefix, comp, tail);
   assert ([comp] + tail)[0] == comp && ([comp] + tail)[1..] == tail;
 }
@@ -222,21 +223,22 @@ lemma Theorem_AppendEvent_PrefixPreserved(
   worldGen: int,
   role: string,
   content: string,
-  toolName: string
+  toolName: string,
+  toolCallId: string
 )
-  ensures var log' := appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName);
+  ensures var log' := appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName, toolCallId);
           |log'| == |log| + 1 &&
           log'[..|log|] == log &&
           log'[|log|].seq_ == |log| &&
           (isModelVisibleKind(kind) && !kind.compaction? ==>
-            deriveMessages(log') == deriveMessages(log) + [ModelMessage(|log|, kind, role, content, toolName)])
+            deriveMessages(log') == deriveMessages(log) + [ModelMessage(|log|, kind, role, content, toolName, toolCallId)])
 {
-  var ev := SessionEvent(|log|, kind, turnId, worldGen, role, content, toolName);
+  var ev := SessionEvent(|log|, kind, turnId, worldGen, role, content, toolName, toolCallId);
   if isModelVisibleKind(kind) && !kind.compaction? {
     Lemma_SliceCompaction_AppendNonCompaction(log, ev);
     Lemma_ProjectVisible_Concat(sliceFromLatestCompaction(log), [ev]);
     assert ([ev])[0] == ev && ([ev])[1..] == [];
-    assert projectVisibleMessages([ev]) == [ModelMessage(|log|, kind, role, content, toolName)];
+    assert projectVisibleMessages([ev]) == [ModelMessage(|log|, kind, role, content, toolName, toolCallId)];
   }
 }
 
@@ -431,8 +433,8 @@ lemma Theorem_AttemptStep_NeverChangesDerivedHistory(st: HarnessTurnState, error
           st'.stepsInTurn == st.stepsInTurn &&
           st'.sessionStoreGen == st.sessionStoreGen
 {
-  Theorem_DeriveMessages_NoAttemptLeak(st.log, st.turnCount, st.pinnedTurnGen, "assistant", errorNote, "");
-  var ev := SessionEvent(|st.log|, assistant_attempt, st.turnCount, st.pinnedTurnGen, "assistant", errorNote, "");
+  Theorem_DeriveMessages_NoAttemptLeak(st.log, st.turnCount, st.pinnedTurnGen, "assistant", errorNote, "", "");
+  var ev := SessionEvent(|st.log|, assistant_attempt, st.turnCount, st.pinnedTurnGen, "assistant", errorNote, "", "");
   Lemma_CountAttempts_Append(st.log, ev);
 }
 
@@ -453,4 +455,139 @@ lemma Theorem_ToolStep_RespectsPinnedPolicy(
   ensures pathConfined
   ensures !(st.pinnedReadOnly && access.write?)
 {
+}
+
+// =========================================================================
+// 5. Tool-Call / Tool-Result Pairing Integrity Theorem (Theorem 9)
+// =========================================================================
+
+lemma Lemma_AreToolCallsPaired_Concat(a: seq<ModelMessage>, b: seq<ModelMessage>)
+  requires areToolCallsPaired(a)
+  requires areToolCallsPaired(b)
+  ensures areToolCallsPaired(a + b)
+  decreases |a|
+{
+  if |a| == 0 {
+    assert a + b == b;
+  } else {
+    var ab := a + b;
+    assert ab[0] == a[0];
+    if a[0].kind.tool_call? {
+      assert |a| >= 2;
+      assert ab[1] == a[1];
+      assert ab[2..] == a[2..] + b;
+      Lemma_AreToolCallsPaired_Concat(a[2..], b);
+    } else {
+      assert !a[0].kind.tool_result?;
+      assert ab[1..] == a[1..] + b;
+      Lemma_AreToolCallsPaired_Concat(a[1..], b);
+    }
+  }
+}
+
+lemma Lemma_DeriveMessages_AppendInvisible(
+  log: seq<SessionEvent>,
+  kind: SessionEventKind,
+  turnId: int,
+  worldGen: int,
+  role: string,
+  content: string,
+  toolName: string,
+  toolCallId: string
+)
+  requires !isModelVisibleKind(kind)
+  ensures deriveMessages(appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName, toolCallId)) ==
+          deriveMessages(log)
+{
+  var ev := SessionEvent(|log|, kind, turnId, worldGen, role, content, toolName, toolCallId);
+  Lemma_SliceCompaction_AppendNonCompaction(log, ev);
+  Lemma_ProjectVisible_Concat(sliceFromLatestCompaction(log), [ev]);
+  assert ([ev])[0] == ev && ([ev])[1..] == [];
+  assert projectVisibleMessages([ev]) == [];
+}
+
+/**
+ * Theorem 9 (Tool-Call / Tool-Result Pairing Preservation Across All Kernel Transitions):
+ * `areToolCallsPaired(deriveMessages(st.log))` holds initially and is preserved by EVERY
+ * kernel transition:
+ *   - `stepStartTurn` (turn_start + user)
+ *   - `stepRecordModelAttempt` (assistant_attempt — invisible to model)
+ *   - `stepRecordModelSuccess` (assistant)
+ *   - `stepRecordToolOutcome` (atomic adjacent tool_call + tool_result with matching non-empty toolCallId & toolName)
+ *   - `stepCompactLog` (resets derived history cleanly to `[compaction]`, never leaving an orphaned tool_result)
+ *   - `stepFinishTurn` (turn_end — invisible to model)
+ *   - `stepApplyProfileReload` (log unchanged)
+ */
+lemma Theorem_DeriveMessages_ToolCallPairingPreserved(
+  st: HarnessTurnState,
+  userPrompt: string,
+  errorNote: string,
+  assistantContent: string,
+  toolCallId: string,
+  toolName: string,
+  argsSummary: string,
+  resultContent: string,
+  summary: string,
+  nextGen: int,
+  nextReadOnly: bool,
+  nextSessionStoreGen: int
+)
+  requires areToolCallsPaired(deriveMessages(st.log))
+  ensures areToolCallsPaired(deriveMessages(initialHarnessTurnState(1, false, 8).log))
+  ensures canStartTurn(st) ==>
+    areToolCallsPaired(deriveMessages(stepStartTurn(st, userPrompt).log))
+  ensures canRecordModelAttempt(st) ==>
+    areToolCallsPaired(deriveMessages(stepRecordModelAttempt(st, errorNote).log))
+  ensures canRecordModelSuccess(st) ==>
+    areToolCallsPaired(deriveMessages(stepRecordModelSuccess(st, assistantContent).log))
+  ensures (st.turnPhase.running? && toolCallId != "") ==>
+    areToolCallsPaired(deriveMessages(stepRecordToolOutcome(st, toolCallId, toolName, argsSummary, resultContent).log))
+  ensures canCompactLog(st) ==>
+    areToolCallsPaired(deriveMessages(stepCompactLog(st, summary).log))
+  ensures canFinishTurn(st) ==>
+    areToolCallsPaired(deriveMessages(stepFinishTurn(st).log))
+  ensures canApplyProfileReload(st, nextGen, nextSessionStoreGen) ==>
+    areToolCallsPaired(deriveMessages(stepApplyProfileReload(st, nextGen, nextReadOnly, nextSessionStoreGen).log))
+{
+  if canStartTurn(st) {
+    var nextTurnId := st.turnCount + 1;
+    var l1 := appendSessionEvent(st.log, turn_start, nextTurnId, st.activeWorldGen, "system", "", "", "");
+    Lemma_DeriveMessages_AppendInvisible(st.log, turn_start, nextTurnId, st.activeWorldGen, "system", "", "", "");
+    Theorem_AppendEvent_PrefixPreserved(l1, user, nextTurnId, st.activeWorldGen, "user", userPrompt, "", "");
+    var uMsg := ModelMessage(|l1|, user, "user", userPrompt, "", "");
+    assert ([uMsg])[0] == uMsg && ([uMsg])[1..] == [];
+    assert areToolCallsPaired([uMsg]);
+    Lemma_AreToolCallsPaired_Concat(deriveMessages(l1), [uMsg]);
+  }
+  if canRecordModelAttempt(st) {
+    Theorem_AttemptStep_NeverChangesDerivedHistory(st, errorNote);
+  }
+  if canRecordModelSuccess(st) {
+    Theorem_AppendEvent_PrefixPreserved(st.log, assistant, st.turnCount, st.pinnedTurnGen, "assistant", assistantContent, "", "");
+    var aMsg := ModelMessage(|st.log|, assistant, "assistant", assistantContent, "", "");
+    assert ([aMsg])[0] == aMsg && ([aMsg])[1..] == [];
+    assert areToolCallsPaired([aMsg]);
+    Lemma_AreToolCallsPaired_Concat(deriveMessages(st.log), [aMsg]);
+  }
+  if st.turnPhase.running? && toolCallId != "" {
+    var l1 := appendSessionEvent(st.log, tool_call, st.turnCount, st.pinnedTurnGen, "assistant", argsSummary, toolName, toolCallId);
+    Theorem_AppendEvent_PrefixPreserved(st.log, tool_call, st.turnCount, st.pinnedTurnGen, "assistant", argsSummary, toolName, toolCallId);
+    Theorem_AppendEvent_PrefixPreserved(l1, tool_result, st.turnCount, st.pinnedTurnGen, "tool", resultContent, toolName, toolCallId);
+    var m1 := ModelMessage(|st.log|, tool_call, "assistant", argsSummary, toolName, toolCallId);
+    var m2 := ModelMessage(|l1|, tool_result, "tool", resultContent, toolName, toolCallId);
+    assert ([m1, m2])[0] == m1 && ([m1, m2])[1] == m2 && ([m1, m2])[2..] == [];
+    assert areToolCallsPaired([m1, m2]);
+    assert deriveMessages(st.log) + [m1] + [m2] == deriveMessages(st.log) + [m1, m2];
+    Lemma_AreToolCallsPaired_Concat(deriveMessages(st.log), [m1, m2]);
+  }
+  if canCompactLog(st) {
+    var compEv := SessionEvent(|st.log|, compaction, st.turnCount, st.activeWorldGen, "system", summary, "", "");
+    Theorem_DeriveMessages_CompactionBarrier(st.log, compEv, []);
+    var cMsg := ModelMessage(|st.log|, compaction, "system", summary, "", "");
+    assert ([cMsg])[0] == cMsg && ([cMsg])[1..] == [];
+    assert areToolCallsPaired([cMsg]);
+  }
+  if canFinishTurn(st) {
+    Lemma_DeriveMessages_AppendInvisible(st.log, turn_end, st.turnCount, st.pinnedTurnGen, "system", "", "", "");
+  }
 }

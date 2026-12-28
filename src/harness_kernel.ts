@@ -33,6 +33,7 @@ export interface SessionEvent {
   role: string;
   content: string;
   toolName: string;
+  toolCallId: string;
 }
 
 export interface ModelMessage {
@@ -41,6 +42,7 @@ export interface ModelMessage {
   role: string;
   content: string;
   toolName: string;
+  toolCallId: string;
 }
 
 export type ToolAccessClass = "read" | "write";
@@ -114,6 +116,7 @@ export function appendSessionEvent(
   role: string,
   content: string,
   toolName: string,
+  toolCallId: string,
 ): SessionEvent[] {
   //@ verify
   const ev: SessionEvent = {
@@ -124,6 +127,7 @@ export function appendSessionEvent(
     role,
     content,
     toolName,
+    toolCallId,
   };
   return [...log, ev];
 }
@@ -165,6 +169,7 @@ export function projectVisibleMessages(events: SessionEvent[]): ModelMessage[] {
     role: h.role,
     content: h.content,
     toolName: h.toolName,
+    toolCallId: h.toolCallId,
   };
   return [msg, ...rest];
 }
@@ -177,6 +182,33 @@ export function projectVisibleMessages(events: SessionEvent[]): ModelMessage[] {
 export function deriveMessages(log: SessionEvent[]): ModelMessage[] {
   //@ verify
   return projectVisibleMessages(sliceFromLatestCompaction(log));
+}
+
+/**
+ * Pure structural predicate ensuring every `tool_call` in derived model history is
+ * immediately paired with a matching `tool_result` sharing the same non-empty
+ * `toolCallId` and `toolName`, with zero orphaned `tool_result`s or dangling calls.
+ */
+export function areToolCallsPaired(msgs: ModelMessage[]): boolean {
+  //@ verify
+  //@ decreases msgs.length
+  if (msgs.length === 0) return true;
+  const h = msgs[0];
+  if (h.kind === "tool_result") return false;
+  if (h.kind === "tool_call") {
+    if (msgs.length < 2) return false;
+    const next = msgs[1];
+    if (
+      next.kind !== "tool_result" ||
+      h.toolCallId === "" ||
+      next.toolCallId !== h.toolCallId ||
+      next.toolName !== h.toolName
+    ) {
+      return false;
+    }
+    return areToolCallsPaired(msgs.slice(2));
+  }
+  return areToolCallsPaired(msgs.slice(1));
 }
 
 export function countAttempts(events: SessionEvent[]): number {
@@ -343,6 +375,12 @@ export function canFinishTurn(st: HarnessTurnState): boolean {
   return st.turnPhase === "running";
 }
 
+export function canCompactLog(st: HarnessTurnState): boolean {
+  //@ verify
+  //@ ensures \result === (st.turnPhase === "idle")
+  return st.turnPhase === "idle";
+}
+
 export function canApplyProfileReload(
   st: HarnessTurnState,
   nextGen: number,
@@ -363,8 +401,8 @@ export function stepStartTurn(st: HarnessTurnState, userPrompt: string): Harness
   //@ verify
   //@ requires canStartTurn(st)
   const nextTurnId = st.turnCount + 1;
-  const l1 = appendSessionEvent(st.log, "turn_start", nextTurnId, st.activeWorldGen, "system", "", "");
-  const l2 = appendSessionEvent(l1, "user", nextTurnId, st.activeWorldGen, "user", userPrompt, "");
+  const l1 = appendSessionEvent(st.log, "turn_start", nextTurnId, st.activeWorldGen, "system", "", "", "");
+  const l2 = appendSessionEvent(l1, "user", nextTurnId, st.activeWorldGen, "user", userPrompt, "", "");
   return {
     activeWorldGen: st.activeWorldGen,
     activeReadOnly: st.activeReadOnly,
@@ -400,6 +438,7 @@ export function stepRecordModelAttempt(st: HarnessTurnState, errorNote: string):
       "assistant",
       errorNote,
       "",
+      "",
     ),
   };
 }
@@ -425,18 +464,20 @@ export function stepRecordModelSuccess(st: HarnessTurnState, content: string): H
       "assistant",
       content,
       "",
+      "",
     ),
   };
 }
 
 export function stepRecordToolOutcome(
   st: HarnessTurnState,
+  toolCallId: string,
   toolName: string,
   argsSummary: string,
   resultContent: string,
 ): HarnessTurnState {
   //@ verify
-  //@ requires st.turnPhase === "running"
+  //@ requires st.turnPhase === "running" && toolCallId !== ""
   const l1 = appendSessionEvent(
     st.log,
     "tool_call",
@@ -445,6 +486,7 @@ export function stepRecordToolOutcome(
     "assistant",
     argsSummary,
     toolName,
+    toolCallId,
   );
   const l2 = appendSessionEvent(
     l1,
@@ -454,6 +496,7 @@ export function stepRecordToolOutcome(
     "tool",
     resultContent,
     toolName,
+    toolCallId,
   );
   return {
     activeWorldGen: st.activeWorldGen,
@@ -471,6 +514,7 @@ export function stepRecordToolOutcome(
 
 export function stepCompactLog(st: HarnessTurnState, summary: string): HarnessTurnState {
   //@ verify
+  //@ requires canCompactLog(st)
   return {
     activeWorldGen: st.activeWorldGen,
     activeReadOnly: st.activeReadOnly,
@@ -489,6 +533,7 @@ export function stepCompactLog(st: HarnessTurnState, summary: string): HarnessTu
       "system",
       summary,
       "",
+      "",
     ),
   };
 }
@@ -506,7 +551,7 @@ export function stepFinishTurn(st: HarnessTurnState): HarnessTurnState {
     turnCount: st.turnCount,
     stepsInTurn: 0,
     maxSteps: st.maxSteps,
-    log: appendSessionEvent(st.log, "turn_end", st.turnCount, st.pinnedTurnGen, "system", "", ""),
+    log: appendSessionEvent(st.log, "turn_end", st.turnCount, st.pinnedTurnGen, "system", "", "", ""),
   };
 }
 

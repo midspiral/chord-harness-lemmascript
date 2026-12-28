@@ -64,7 +64,7 @@ flowchart LR
 - **`workspace-fs` (tied resource):** Owns workspace root identity and safe file operations (`read`, `list`, `write`, `grep`). Enforces lexical path confinement via the verified kernel plus runtime `realpath` symlink checks.
 - **`llm` (swappable provider):** Minimal request/response adapter interface. Ships with:
   - a deterministic scripted/mock adapter (for offline demos, tests, and live MBT with zero API keys), and
-  - an optional thin OpenAI/DeepSeek-compatible text-completion HTTP adapter (`DEEPSEEK_API_KEY` / `OPENAI_API_KEY`, zero npm dependencies via built-in `fetch`; HTTP tool-call wire formatting is out of scope for v0).
+  - an optional zero-dependency OpenAI/DeepSeek-compatible HTTP Chat Completions adapter (`DEEPSEEK_API_KEY` / `OPENAI_API_KEY`, built-in `fetch`) with full function `tools` schemas, `tool_calls`, and `role: "tool"` (`tool_call_id`) replay.
 - **`agent-loop`:** Runs multi-step turns (`model call -> guarded tool calls -> repeat until done or step cap`) inside `chord.run(world => ...)`.
 
 ### 3.2 Declarative Contribution Spaces

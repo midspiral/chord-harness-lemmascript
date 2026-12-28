@@ -2,9 +2,9 @@
 
 datatype SessionEventKind = turn_start | user | assistant | assistant_attempt | tool_call | tool_result | compaction | turn_end
 
-datatype SessionEvent = SessionEvent(seq_: int, kind: SessionEventKind, turnId: int, worldGen: int, role: string, content: string, toolName: string)
+datatype SessionEvent = SessionEvent(seq_: int, kind: SessionEventKind, turnId: int, worldGen: int, role: string, content: string, toolName: string, toolCallId: string)
 
-datatype ModelMessage = ModelMessage(seq_: int, kind: SessionEventKind, role: string, content: string, toolName: string)
+datatype ModelMessage = ModelMessage(seq_: int, kind: SessionEventKind, role: string, content: string, toolName: string, toolCallId: string)
 
 datatype ToolAccessClass = read | write
 
@@ -40,9 +40,9 @@ function isModelVisibleKind(kind: SessionEventKind): bool
   ((((kind.user? || kind.assistant?) || kind.tool_call?) || kind.tool_result?) || kind.compaction?)
 }
 
-function appendSessionEvent(log: seq<SessionEvent>, kind: SessionEventKind, turnId: int, worldGen: int, role: string, content: string, toolName: string): seq<SessionEvent>
+function appendSessionEvent(log: seq<SessionEvent>, kind: SessionEventKind, turnId: int, worldGen: int, role: string, content: string, toolName: string, toolCallId: string): seq<SessionEvent>
 {
-  var ev := SessionEvent(|log|, kind, turnId, worldGen, role, content, toolName);
+  var ev := SessionEvent(|log|, kind, turnId, worldGen, role, content, toolName, toolCallId);
   (log + [ev])
 }
 
@@ -80,13 +80,19 @@ function projectVisibleMessages(events: seq<SessionEvent>): seq<ModelMessage>
     if !(isModelVisibleKind(h.kind)) then
       rest
     else
-      var msg := ModelMessage(h.seq_, h.kind, h.role, h.content, h.toolName);
+      var msg := ModelMessage(h.seq_, h.kind, h.role, h.content, h.toolName, h.toolCallId);
       ([msg] + rest)
 }
 
 function deriveMessages(log: seq<SessionEvent>): seq<ModelMessage>
 {
   projectVisibleMessages(sliceFromLatestCompaction(log))
+}
+
+function areToolCallsPaired(msgs: seq<ModelMessage>): bool
+  decreases |msgs|
+{
+  ((|msgs| == 0) || (var h := msgs[0]; (if h.kind.tool_result? then false else (if h.kind.tool_call? then (if (|msgs| < 2) then false else (var next := msgs[1]; (if ((((!next.kind.tool_result?) || (h.toolCallId == "")) || (next.toolCallId != h.toolCallId)) || (next.toolName != h.toolName)) then false else areToolCallsPaired(msgs[2..])))) else areToolCallsPaired(msgs[1..])))))
 }
 
 function countAttempts(events: seq<SessionEvent>): int
@@ -235,6 +241,16 @@ lemma canFinishTurn_ensures(st: HarnessTurnState)
 {
 }
 
+function canCompactLog(st: HarnessTurnState): bool
+{
+  st.turnPhase.idle?
+}
+
+lemma canCompactLog_ensures(st: HarnessTurnState)
+  ensures (canCompactLog(st) == st.turnPhase.idle?)
+{
+}
+
 function canApplyProfileReload(st: HarnessTurnState, nextGen: int, nextSessionStoreGen: int): bool
 {
   (((nextGen > st.activeWorldGen) && (nextSessionStoreGen == st.sessionStoreGen)) && (st.turnPhase.idle? || (st.pinnedTurnGen == st.activeWorldGen)))
@@ -249,40 +265,42 @@ function stepStartTurn(st: HarnessTurnState, userPrompt: string): HarnessTurnSta
   requires canStartTurn(st)
 {
   var nextTurnId := (st.turnCount + 1);
-  var l1 := appendSessionEvent(st.log, SessionEventKind.turn_start, nextTurnId, st.activeWorldGen, "system", "", "");
-  var l2 := appendSessionEvent(l1, SessionEventKind.user, nextTurnId, st.activeWorldGen, "user", userPrompt, "");
+  var l1 := appendSessionEvent(st.log, SessionEventKind.turn_start, nextTurnId, st.activeWorldGen, "system", "", "", "");
+  var l2 := appendSessionEvent(l1, SessionEventKind.user, nextTurnId, st.activeWorldGen, "user", userPrompt, "", "");
   HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, TurnPhase.running, st.activeWorldGen, st.activeReadOnly, nextTurnId, 0, st.maxSteps, l2)
 }
 
 function stepRecordModelAttempt(st: HarnessTurnState, errorNote: string): HarnessTurnState
   requires canRecordModelAttempt(st)
 {
-  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, st.stepsInTurn, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.assistant_attempt, st.turnCount, st.pinnedTurnGen, "assistant", errorNote, ""))
+  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, st.stepsInTurn, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.assistant_attempt, st.turnCount, st.pinnedTurnGen, "assistant", errorNote, "", ""))
 }
 
 function stepRecordModelSuccess(st: HarnessTurnState, content: string): HarnessTurnState
   requires canRecordModelSuccess(st)
 {
-  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, (st.stepsInTurn + 1), st.maxSteps, appendSessionEvent(st.log, SessionEventKind.assistant, st.turnCount, st.pinnedTurnGen, "assistant", content, ""))
+  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, (st.stepsInTurn + 1), st.maxSteps, appendSessionEvent(st.log, SessionEventKind.assistant, st.turnCount, st.pinnedTurnGen, "assistant", content, "", ""))
 }
 
-function stepRecordToolOutcome(st: HarnessTurnState, toolName: string, argsSummary: string, resultContent: string): HarnessTurnState
+function stepRecordToolOutcome(st: HarnessTurnState, toolCallId: string, toolName: string, argsSummary: string, resultContent: string): HarnessTurnState
   requires st.turnPhase.running?
+  requires (toolCallId != "")
 {
-  var l1 := appendSessionEvent(st.log, SessionEventKind.tool_call, st.turnCount, st.pinnedTurnGen, "assistant", argsSummary, toolName);
-  var l2 := appendSessionEvent(l1, SessionEventKind.tool_result, st.turnCount, st.pinnedTurnGen, "tool", resultContent, toolName);
+  var l1 := appendSessionEvent(st.log, SessionEventKind.tool_call, st.turnCount, st.pinnedTurnGen, "assistant", argsSummary, toolName, toolCallId);
+  var l2 := appendSessionEvent(l1, SessionEventKind.tool_result, st.turnCount, st.pinnedTurnGen, "tool", resultContent, toolName, toolCallId);
   HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, st.stepsInTurn, st.maxSteps, l2)
 }
 
 function stepCompactLog(st: HarnessTurnState, summary: string): HarnessTurnState
+  requires canCompactLog(st)
 {
-  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, st.stepsInTurn, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.compaction, st.turnCount, st.activeWorldGen, "system", summary, ""))
+  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, st.turnPhase, st.pinnedTurnGen, st.pinnedReadOnly, st.turnCount, st.stepsInTurn, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.compaction, st.turnCount, st.activeWorldGen, "system", summary, "", ""))
 }
 
 function stepFinishTurn(st: HarnessTurnState): HarnessTurnState
   requires canFinishTurn(st)
 {
-  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, TurnPhase.idle, 0, false, st.turnCount, 0, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.turn_end, st.turnCount, st.pinnedTurnGen, "system", "", ""))
+  HarnessTurnState(st.activeWorldGen, st.activeReadOnly, st.sessionStoreGen, TurnPhase.idle, 0, false, st.turnCount, 0, st.maxSteps, appendSessionEvent(st.log, SessionEventKind.turn_end, st.turnCount, st.pinnedTurnGen, "system", "", "", ""))
 }
 
 function stepApplyProfileReload(st: HarnessTurnState, nextGen: int, nextReadOnly: bool, nextSessionStoreGen: int): HarnessTurnState

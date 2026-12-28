@@ -27,6 +27,7 @@ import {
 import type { VerifiedSpaceView } from "chord-lemmascript/witness";
 
 import {
+  canCompactLog,
   canExecuteToolStep,
   canFinishTurn,
   canRecordModelAttempt,
@@ -128,6 +129,7 @@ export interface TurnExecutionResult {
   readonly steps: number;
   readonly attempts: number;
   readonly toolCallsExecuted: readonly {
+    readonly id: string;
     readonly name: string;
     readonly allowed: boolean;
     readonly output: string;
@@ -207,7 +209,7 @@ function findDuplicatePromptSectionId(
 function appendStepEvents(store: SessionStoreService, next: HarnessTurnState): void {
   for (let i = store.events().length; i < next.log.length; i++) {
     const e = next.log[i]!;
-    store.append(e.kind, e.turnId, e.worldGen, e.role, e.content, e.toolName);
+    store.append(e.kind, e.turnId, e.worldGen, e.role, e.content, e.toolName, e.toolCallId);
   }
 }
 
@@ -522,7 +524,7 @@ export class ChordHarness {
       let systemPrompt = "";
       let finalContent = "";
       let attemptsInTurn = 0;
-      const toolCallsExecuted: Array<{ name: string; allowed: boolean; output: string }> = [];
+      const toolCallsExecuted: Array<{ id: string; name: string; allowed: boolean; output: string }> = [];
 
       try {
         systemPrompt = this.assembleSystemPrompt(world);
@@ -530,6 +532,7 @@ export class ChordHarness {
           name: w.payload.name,
           description: w.payload.description,
           access: w.payload.access,
+          parameters: w.payload.parameters,
         }));
 
         if (hooks?.afterPin) {
@@ -575,25 +578,40 @@ export class ChordHarness {
             break;
           }
 
-          for (const call of response.toolCalls) {
-            if (hooks?.beforeTool) {
-              await hooks.beforeTool(call.name);
+          const batchCallIds = new Set<string>();
+          const stepNum = this.activeTurn.stepsInTurn;
+          for (let callIdx = 0; callIdx < response.toolCalls.length; callIdx++) {
+            const call = response.toolCalls[callIdx]!;
+            const rawId = typeof call.id === "string" ? call.id.trim() : "";
+            let toolCallId = rawId !== "" ? rawId : `tc_${turnId}_${stepNum}_${callIdx}`;
+            let dedupSuffix = 1;
+            while (batchCallIds.has(toolCallId)) {
+              toolCallId = `${rawId !== "" ? rawId : `tc_${turnId}_${stepNum}`}_${callIdx}_${dedupSuffix++}`;
             }
-            const winner = toolsView.resolve(call.name);
+            batchCallIds.add(toolCallId);
+
+            const normalizedCall = { ...call, id: toolCallId };
+
+            if (hooks?.beforeTool) {
+              await hooks.beforeTool(normalizedCall.name);
+            }
+            const winner = toolsView.resolve(normalizedCall.name);
             let output: string;
             let allowed = false;
 
-            if (!winner) {
-              output = `DENIED: unknown tool "${call.name}"`;
+            if (normalizedCall.parseError) {
+              output = `DENIED (invalid_arguments: ${normalizedCall.parseError})`;
+            } else if (!winner) {
+              output = `DENIED: unknown tool "${normalizedCall.name}"`;
             } else {
               const tool = winner.payload;
               const pathArg =
-                tool.hasPathArg && call.args.path !== undefined
-                  ? String(call.args.path)
+                tool.hasPathArg && normalizedCall.args.path !== undefined
+                  ? String(normalizedCall.args.path)
                   : tool.hasPathArg && tool.allowRootPath
                     ? "."
                     : undefined;
-              const guardVerdict = await guardsView.evaluate({ call, tool, pathArg });
+              const guardVerdict = await guardsView.evaluate({ call: normalizedCall, tool, pathArg });
               const pathConfined = tool.hasPathArg
                 ? checkWorkspacePathLexical(pathArg ?? "", tool.allowRootPath === true).ok
                 : true;
@@ -605,19 +623,34 @@ export class ChordHarness {
                 output = `DENIED (${guardVerdict.reason ?? "policy"} by ${guardVerdict.deniedBy ?? "kernel"})`;
               } else {
                 allowed = true;
-                let rawOut = await tool.execute(call.args);
-                for (const h of hooksView) {
-                  if (h.payload.afterExecute) {
-                    rawOut = h.payload.afterExecute(call, rawOut);
+                try {
+                  let rawOut = await tool.execute(normalizedCall.args);
+                  for (const h of hooksView) {
+                    if (h.payload.afterExecute) {
+                      rawOut = h.payload.afterExecute(normalizedCall, rawOut);
+                    }
                   }
+                  output = rawOut;
+                } catch (err) {
+                  let rawErr = `ERROR: ${err instanceof Error ? err.message : String(err)}`;
+                  for (const h of hooksView) {
+                    if (h.payload.afterExecute) {
+                      rawErr = h.payload.afterExecute(normalizedCall, rawErr);
+                    }
+                  }
+                  output = rawErr;
                 }
-                output = rawOut;
               }
             }
 
-            const argsSummary = JSON.stringify(call.args);
-            appendStepEvents(store, stepRecordToolOutcome(this.projectKernelState(), call.name, argsSummary, output));
-            toolCallsExecuted.push({ name: call.name, allowed, output });
+            const argsSummary = call.parseError
+              ? JSON.stringify({ _raw: call.rawArguments ?? "", _parseError: call.parseError })
+              : JSON.stringify(call.args);
+            appendStepEvents(
+              store,
+              stepRecordToolOutcome(this.projectKernelState(), toolCallId, call.name, argsSummary, output),
+            );
+            toolCallsExecuted.push({ id: toolCallId, name: call.name, allowed, output });
           }
         }
       } finally {
@@ -652,6 +685,9 @@ export class ChordHarness {
     this.checkSessionWrite(world);
     const store = world.service("sessionStore");
     const cur = this.projectKernelState();
+    if (!canCompactLog(cur)) {
+      throw new Error("Cannot compact session while a turn is running");
+    }
     appendStepEvents(store, stepCompactLog(cur, summary));
   }
 

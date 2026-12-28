@@ -77,6 +77,7 @@ const stages = {
       "specs/bug_unauthorized_write.qnt",
       "specs/bug_turn_gen_drift.qnt",
       "specs/bug_session_reset.qnt",
+      "specs/bug_orphan_tool_result.qnt",
     ]) {
       run("quint", ["typecheck", spec]);
     }
@@ -130,6 +131,16 @@ const stages = {
       "--max-steps=30",
       "--verbosity=0",
     ]);
+    runExpectViolation("orphan-tool-result-sim", "quint", [
+      "run",
+      "specs/bug_orphan_tool_result.qnt",
+      "--backend=typescript",
+      "--main=bug_orphan_tool_result",
+      "--invariant=ToolCallPairingInv",
+      "--max-samples=500",
+      "--max-steps=30",
+      "--verbosity=0",
+    ]);
   },
 
   tlc() {
@@ -158,10 +169,16 @@ const stages = {
       [LQ, "verify", "specs/bug_session_reset.qnt", "--main=bug_session_reset", "--invariant=SessionContinuityInv", "--verifier=tlc"],
       { mode: "tlc" },
     );
+    runExpectViolation(
+      "orphan-tool-result-tlc",
+      "node",
+      [LQ, "verify", "specs/bug_orphan_tool_result.qnt", "--main=bug_orphan_tool_result", "--invariant=ToolCallPairingInv", "--verifier=tlc"],
+      { mode: "tlc" },
+    );
   },
 
   test() {
-    run("node", ["--test", "test/harness.test.ts"]);
+    run("node", ["--test", "test/harness.test.ts", "test/http_cli.test.ts"]);
   },
 
   mbt() {

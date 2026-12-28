@@ -8,7 +8,7 @@
  *   - Chord's built-in history-independent Contribution Spaces (`DispatchSpace`, `GuardSpace`, `PipelineSpace`).
  */
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 
 import {
@@ -151,22 +151,51 @@ export function createWorkspaceFsModule<Services extends { workspaceFs: Workspac
           writeFileSync(abs, content, "utf8");
         },
         grepFiles(pattern, relDir = ".") {
+          if (pattern === "") {
+            throw new Error("grep_files requires a non-empty pattern");
+          }
           const startAbs = resolveSafe(relDir, true);
           const matches: string[] = [];
+          const grepSingleFile = (filePath: string) => {
+            const st = statSync(filePath);
+            if (!st.isFile() || st.size > maxBytes) return;
+            const text = readFileSync(filePath, "utf8");
+            const lines = text.split("\n");
+            for (let i = 0; i < lines.length; i++) {
+              if (lines[i]!.includes(pattern)) {
+                matches.push(`${relative(rootReal, filePath)}:${i + 1}:${lines[i]}`);
+              }
+            }
+          };
+          if (statSync(startAbs).isFile()) {
+            grepSingleFile(startAbs);
+            return matches;
+          }
+          const visitedDirs = new Set<string>();
           const walk = (dir: string) => {
-            for (const entry of readdirSync(dir).sort()) {
-              const full = join(dir, entry);
+            const realDir = realpathSync(dir);
+            const relToRoot = relative(rootReal, realDir);
+            if (relToRoot.startsWith("..") || relToRoot.startsWith(sep) || (relToRoot.length >= 2 && relToRoot[1] === ":")) {
+              return;
+            }
+            if (visitedDirs.has(realDir)) return;
+            visitedDirs.add(realDir);
+            for (const entry of readdirSync(realDir).sort()) {
+              const full = join(realDir, entry);
+              const lst = lstatSync(full);
+              if (lst.isSymbolicLink()) {
+                if (!existsSync(full)) continue;
+                try {
+                  assertRealpathConfined(rootReal, full);
+                } catch {
+                  continue;
+                }
+              }
               const st = statSync(full);
               if (st.isDirectory()) {
                 walk(full);
               } else if (st.isFile()) {
-                const text = readFileSync(full, "utf8");
-                const lines = text.split("\n");
-                for (let i = 0; i < lines.length; i++) {
-                  if (lines[i]!.includes(pattern)) {
-                    matches.push(`${relative(rootReal, full)}:${i + 1}:${lines[i]}`);
-                  }
-                }
+                grepSingleFile(full);
               }
             }
           };
@@ -190,6 +219,8 @@ export interface ToolCallRequest {
   readonly id: string;
   readonly name: string;
   readonly args: Readonly<Record<string, unknown>>;
+  readonly rawArguments?: string;
+  readonly parseError?: string;
 }
 
 export interface ToolSpec {
@@ -198,6 +229,7 @@ export interface ToolSpec {
   readonly access: ToolAccessClass;
   readonly hasPathArg: boolean;
   readonly allowRootPath?: boolean;
+  readonly parameters?: Readonly<Record<string, unknown>>;
   execute(args: Readonly<Record<string, unknown>>): string | Promise<string>;
 }
 
@@ -238,6 +270,14 @@ export function createReadToolsModule<Services extends { workspaceFs: WorkspaceF
           description: "Read a UTF-8 file inside the workspace.",
           access: "read",
           hasPathArg: true,
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Workspace-relative file path to read." },
+            },
+            required: ["path"],
+            additionalProperties: false,
+          },
           execute: (args) => deps.workspaceFs.readFile(String(args.path ?? "")),
         },
       };
@@ -249,6 +289,13 @@ export function createReadToolsModule<Services extends { workspaceFs: WorkspaceF
           access: "read",
           hasPathArg: true,
           allowRootPath: true,
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Workspace-relative directory path (defaults to '.')." },
+            },
+            additionalProperties: false,
+          },
           execute: (args) => JSON.stringify(deps.workspaceFs.listDir(String(args.path ?? "."))),
         },
       };
@@ -260,8 +307,22 @@ export function createReadToolsModule<Services extends { workspaceFs: WorkspaceF
           access: "read",
           hasPathArg: true,
           allowRootPath: true,
-          execute: (args) =>
-            JSON.stringify(deps.workspaceFs.grepFiles(String(args.pattern ?? ""), String(args.path ?? "."))),
+          parameters: {
+            type: "object",
+            properties: {
+              pattern: { type: "string", description: "Literal substring to search for." },
+              path: { type: "string", description: "Workspace-relative directory to search (defaults to '.')." },
+            },
+            required: ["pattern"],
+            additionalProperties: false,
+          },
+          execute: (args) => {
+            if (typeof args.pattern !== "string" || args.pattern === "") {
+              throw new Error("grep_files requires non-empty string 'pattern'");
+            }
+            const rel = args.path === undefined ? "." : String(args.path);
+            return JSON.stringify(deps.workspaceFs.grepFiles(args.pattern, rel));
+          },
         },
       };
       return {
@@ -292,11 +353,24 @@ export function createWriteToolsModule<Services extends { workspaceFs: Workspace
           description: "Write a UTF-8 file inside the workspace.",
           access: "write",
           hasPathArg: true,
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Workspace-relative file path to write." },
+              content: { type: "string", description: "UTF-8 file content to write." },
+            },
+            required: ["path", "content"],
+            additionalProperties: false,
+          },
           execute: (args) => {
-            const p = String(args.path ?? "");
-            const content = String(args.content ?? "");
-            deps.workspaceFs.writeFile(p, content);
-            return `wrote ${p} (${content.length} chars)`;
+            if (typeof args.path !== "string" || args.path === "") {
+              throw new Error("write_file requires non-empty string 'path'");
+            }
+            if (typeof args.content !== "string") {
+              throw new Error("write_file requires string 'content'");
+            }
+            deps.workspaceFs.writeFile(args.path, args.content);
+            return `wrote ${args.path} (${args.content.length} chars)`;
           },
         },
       };

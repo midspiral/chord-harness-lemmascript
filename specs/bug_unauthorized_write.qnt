@@ -6,13 +6,14 @@ module bug_unauthorized_write {
   import harness_core.* from "./harness"
 
   action buggyExecuteWrite: bool = {
-    val eAssist = { seq: st.log.length(), kind: "assistant", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "assistant", content: "call_tool", toolName: "" }
-    val eCall = { seq: st.log.length() + 1, kind: "tool_call", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "assistant", content: "confined", toolName: "write_file" }
+    val callId = deterministicCallId(st.turnCount, st.stepsInTurn)
+    val eAssist = { seq: st.log.length(), kind: "assistant", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "assistant", content: "call_tool", toolName: "", toolCallId: "" }
+    val eCall = { seq: st.log.length() + 1, kind: "tool_call", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "assistant", content: "confined", toolName: "write_file", toolCallId: callId }
     // BUG: executes write_file ignoring `st.pinnedReadOnly`!
-    val eRes = { seq: st.log.length() + 2, kind: "tool_result", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "tool", content: "executed", toolName: "write_file" }
+    val eRes = { seq: st.log.length() + 2, kind: "tool_result", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "tool", content: "executed", toolName: "write_file", toolCallId: callId }
     val nextSteps = st.stepsInTurn + 1
     val willClose = nextSteps >= st.maxSteps
-    val eEnd = { seq: st.log.length() + 3, kind: "turn_end", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "system", content: "", toolName: "" }
+    val eEnd = { seq: st.log.length() + 3, kind: "turn_end", turnId: st.turnCount, worldGen: st.pinnedTurnGen, role: "system", content: "", toolName: "", toolCallId: "" }
     all {
       canRecordModelSuccess(st),
       st' = {

@@ -26,20 +26,20 @@ A small, verified, **everything-is-a-plugin** AI agent harness inspired by [Deep
 
 ## What Is Proved?
 
-- **Dafny (46 VCs, 0 errors, 0 assumes, 0 axioms)** verifies [`src/harness_kernel.ts`](src/harness_kernel.ts) → [`proofs/src/harness_kernel.dfy`](proofs/src/harness_kernel.dfy) (enforced additions-only via `lsc gen-check`) plus [`proofs/harness_laws.dfy`](proofs/harness_laws.dfy):
+- **Dafny (52 VCs, 0 errors, 0 assumes, 0 axioms)** verifies [`src/harness_kernel.ts`](src/harness_kernel.ts) → [`proofs/src/harness_kernel.dfy`](proofs/src/harness_kernel.dfy) (enforced additions-only via `lsc gen-check`) plus [`proofs/harness_laws.dfy`](proofs/harness_laws.dfy):
   - **Attempt isolation (`Theorem_DeriveMessages_NoAttemptLeak`):** Failed/retried `assistant_attempt` events stay durably logged for audit but never enter `deriveMessages(log)`.
   - **Compaction barrier soundness (`Theorem_DeriveMessages_CompactionBarrier`):** A `"compaction"` event cleanly resets model-visible history to `[compactionSummary] + subsequentVisibleEvents`.
   - **Append-only prefix preservation (`Theorem_AppendEvent_PrefixPreserved`):** Appending events strictly preserves all prior indices and sequential `seq` numbering.
   - **Lexical workspace path confinement (`Theorem_PathConfinement_NoEscape`):** `isPathConfined` guarantees non-negative depth at *every* prefix (blocking even temporary `../workspace/file` escapes), zero empty/`"."`/`".."` segments after normalization, and rejection of absolute paths, drive prefixes, and NUL bytes.
   - **Monotonic tool authorization (`Theorem_AuthorizeToolCall_MonotonicSafety`):** `readOnly` unconditionally blocks `"write"` tools, unconfined paths are blocked, `deniedTools` are blocked, and tightening policy never turns a denied call into an allowed call.
-  - **Pinned-turn & live-reload transitions (`Theorems 6–8`):** Live reloads preserve `pinnedTurnGen`, `pinnedReadOnly`, `sessionStoreGen`, and `log`; failed model attempts never alter `deriveMessages`; tool steps enforce pinned `readOnly` and path confinement.
+  - **Pinned-turn, live-reload & tool-call pairing transitions (`Theorems 6–9`):** Live reloads preserve `pinnedTurnGen`, `pinnedReadOnly`, `sessionStoreGen`, and `log`; failed model attempts never alter `deriveMessages`; tool steps enforce pinned `readOnly` and path confinement; and every kernel transition preserves `areToolCallsPaired(deriveMessages(log))` (every `tool_call` pairs immediately with a matching `tool_result` sharing the same non-empty `toolCallId` and `toolName`, with zero orphaned `tool_result`s across retries or compactions).
 - **Proof-Carrying Custom Space (`chord-lemmascript/witness`):**
   - `GREEDY_INSERTION_PACKER` (packs in raw load order) is **rejected by Dafny** (`HostObligation_SwapInvariant` fails on budget overflow).
   - `PRIORITY_BUDGET_PACKER` (computes permutation-invariant `minBudget`, sorts by `(priority DESC, tieRank ASC)`, proves `sumTokens <= budget`, and returns each section's verified 0-based slot index) is **verified by LemmaScript + Dafny** and executed live inside `ChordHarness`.
 - **Quint & Exhaustive TLC (`specs/harness.qnt`):**
-  - Checks **5 global safety invariants** (`TurnSnapshotConsistencyInv`, `SessionContinuityInv`, `NoUnauthorizedMutationInv`, `NoAttemptLeakInv`, `SingleOpenTurnInv`) over **207,489 distinct states** (`257,103` generated, depth `12`, 0 errors in 4s), plus **4/4 negative controls caught** in both simulation and TLC (`bug_attempt_leak`, `bug_unauthorized_write`, `bug_turn_gen_drift`, `bug_session_reset`).
+  - Checks **6 global safety invariants** (`TurnSnapshotConsistencyInv`, `SessionContinuityInv`, `NoUnauthorizedMutationInv`, `NoAttemptLeakInv`, `SingleOpenTurnInv`, `ToolCallPairingInv`) over **207,489 distinct states** (`257,103` generated, depth `12`, 0 errors in 4s), plus **5/5 negative controls caught** in both simulation and TLC (`bug_attempt_leak`, `bug_unauthorized_write`, `bug_turn_gen_drift`, `bug_session_reset`, `bug_orphan_tool_result`).
 - **Live Model-Based Testing (`test/mbt.test.ts`):**
-  - Replays **60 adversarial Quint traces (660 steps)** — exercising 120 turns, 120 live profile reloads (including mid-turn reloads while `chord.run()` stays pinned), 88 retry attempts, 140 guarded tool steps on real files, and 60 compactions — comparing **full `SessionEvent` records** (including `seq`, `kind`, `turnId`, `worldGen`, tool outcomes, and real disk write/read effects) with **0 mismatches** and zero driver shadow state.
+  - Replays **60 adversarial Quint traces (660 steps)** — exercising 120 turns, 120 live profile reloads (including mid-turn reloads while `chord.run()` stays pinned), 88 retry attempts, 140 guarded tool steps on real files, and 60 compactions — comparing **full `SessionEvent` records** (including `seq`, `kind`, `turnId`, `worldGen`, `toolCallId`, tool outcomes, `areToolCallsPaired`, and real disk write/read effects) with **0 mismatches** and zero driver shadow state.
 
 See [VERIFICATION.md](VERIFICATION.md) for the complete theorem matrix and Trusted Computing Base (TCB).
 
@@ -54,7 +54,14 @@ git clone https://github.com/midspiral/chord-harness-lemmascript
 cd chord-harness-lemmascript
 npm install
 npm run example:demo
+npm run cli -- --mock
 npm run test
+```
+
+For real API calls with the interactive CLI (supporting live `/ro on|off`, `/model <name>`, `/deny <tool>`, `/allow <tool>`, `/compact <summary>`, and `--session <file.jsonl>` durable resume):
+
+```sh
+DEEPSEEK_API_KEY=... npm run cli -- --workspace . --session .chord-session.jsonl
 ```
 
 For formal verification (`verify:dafny`, `verify:quint`, `verify:tlc`, `test:mbt`, `test:witness`), also clone and build sibling checkouts of [`midspiral/LemmaScript`](https://github.com/midspiral/LemmaScript) and [`midspiral/lemmascript-quint`](https://github.com/midspiral/lemmascript-quint) alongside Dafny 4.11+, Quint 0.32+, and Java 21 (for TLC).
@@ -101,7 +108,7 @@ reload.retained; // includes "session-store" and "workspace-fs"
 await harness.dispose();
 ```
 
-For real API calls, swap `llmModuleFactory` to `(profile) => createOpenAICompatibleLlmModule({ model: profile.model, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" })`. *(Note: the built-in HTTP adapter currently performs text-only completions and does not yet wire tool-call schemas/responses over HTTP.)*
+For real API calls (including full OpenAI/DeepSeek function `tools` schemas, `tool_calls`, and `tool_call_id` replay across JSONL restarts), swap `llmModuleFactory` to `(profile) => createOpenAICompatibleLlmModule({ model: profile.model, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" })`.
 
 ---
 
@@ -113,14 +120,16 @@ src/harness_kernel.contracts.qnt   Auto-generated Quint contracts (`lemmascript-
 src/prompt_packer.ts               Proof-carrying budget-bounded prompt packer candidates (`chord-lemmascript/witness`)
 src/session.ts                     Tied `session-store` module (in-memory + optional JSONL persistence)
 src/tools.ts                       Workspace FS (lexical proof + `realpathSync` symlink check), tools, guards & hooks
-src/llm.ts                         Swappable LLM seam (`ScriptedLlmAdapter` + optional OpenAI/DeepSeek `fetch` adapter)
+src/llm.ts                         Swappable LLM seam (`ScriptedLlmAdapter` + OpenAI/DeepSeek tool-calling HTTP adapter)
 src/harness.ts                     `ChordHarness` profile builder, admission gate, `scope()` subagent realm & `runTurn()`
+src/cli.ts                         Zero-dependency interactive CLI (`--mock` or HTTP) with live Chord reload slash commands
 proofs/src/harness_kernel.dfy(.gen) LemmaScript-generated Dafny verified via `lsc gen-check` (0 assumes, 0 axioms)
-proofs/harness_laws.dfy            Unbounded Dafny proofs of Theorems 1–8 (46 total VCs, 0 errors)
-specs/harness.qnt                  Contract-linked multi-turn + live-reload + retry + compaction spec (5 invariants)
-specs/bug_*.qnt                    4 targeted negative controls (caught in both Quint sim & exhaustive TLC)
+proofs/harness_laws.dfy            Unbounded Dafny proofs of Theorems 1–9 (52 total VCs, 0 errors)
+specs/harness.qnt                  Contract-linked multi-turn + live-reload + retry + compaction spec (6 invariants)
+specs/bug_*.qnt                    5 targeted negative controls (caught in both Quint sim & exhaustive TLC)
 test/harness.test.ts               17 core runtime, JSONL, gate, pinned-turn, slow-release, priority-reload & subagent tests
-test/mbt.test.ts                   Live `runQuintMBT` (60 traces, 660 steps, full event + disk observation, 0 mismatches)
+test/http_cli.test.ts              4 HTTP tool-calling mock-server, toolCallId JSONL replay, grep symlink & CLI tests
+test/mbt.test.ts                   Live `runQuintMBT` (60 traces, 660 steps, full event + toolCallId + disk observation, 0 mismatches)
 test/witness.test.ts               LemmaScript + Dafny prompt packer witness, duplicate sectionId & demo tests
 examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-turn live profile reload)
 ```
@@ -131,13 +140,14 @@ examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-t
 
 ```sh
 npm run typecheck       # Strict TypeScript check against installed chord-lemmascript
-npm run test            # Core harness runtime, JSONL, gate, pinned-turn & regression tests (17 tests)
+npm run test            # Core, HTTP tool-calling & CLI tests (21 tests)
 npm run example:demo    # Run offline live plugin agent harness demo
-npm run verify:dafny    # lsc gen-check + axiom-free check + Dafny (46 VCs, 0 errors)
-npm run verify:quint    # Emit/typecheck contracts + 500-trace Quint sim + 4 negative controls
-npm run verify:tlc      # Exhaustive TLC (207,489 distinct states) + 4 TLC negative controls
+npm run cli -- --mock   # Run interactive CLI offline (or omit --mock for DeepSeek/OpenAI)
+npm run verify:dafny    # lsc gen-check + axiom-free check + Dafny (52 VCs, 0 errors)
+npm run verify:quint    # Emit/typecheck contracts + 500-trace Quint sim + 5 negative controls
+npm run verify:tlc      # Exhaustive TLC (207,489 distinct states) + 5 TLC negative controls
 npm run test:mbt        # Live Quint MBT (60 traces, 660 steps against real ChordHarness)
 npm run test:witness    # LemmaScript + Dafny prompt packer witness & demo tests (4 tests)
-npm run verify          # Run typecheck, Dafny, Quint, core tests, live MBT & witness tests
+npm run verify          # Run typecheck, Dafny, Quint, core/HTTP/CLI tests, live MBT & witness tests
 npm run verify:all      # Everything including exhaustive TLC
 ```

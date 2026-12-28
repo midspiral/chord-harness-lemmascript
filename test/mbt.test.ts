@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 import { defineModule } from "chord-lemmascript";
 
 import {
+  areToolCallsPaired,
   ChordHarness,
   type HarnessProfile,
   type HarnessServices,
@@ -260,7 +261,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/harness.qnt against real as
                 content: "call_tool",
                 toolCalls: [
                   {
-                    id: `tc-${totalToolSteps}`,
+                    id: `tc_${stBefore.turnCount}_${stBefore.stepsInTurn}`,
                     name: toolName,
                     args: access === "write" ? { path, content: "mbt" } : { path },
                   },
@@ -339,6 +340,7 @@ test("Live Quint MBT: 60 adversarial traces of specs/harness.qnt against real as
 
           assert.deepEqual(realEvents, st.log, "SessionStore and kernel event logs disagree");
           assert.equal(store.acquiredGen, st.sessionStoreGen, "SessionStore handle generation drifted");
+          assert.equal(areToolCallsPaired([...realDerived]), true, "Derived messages violated tool-call pairing");
 
           return {
             activeWorldGen: world.generation,

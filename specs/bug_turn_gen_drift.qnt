@@ -7,9 +7,10 @@ module bug_turn_gen_drift {
 
   action buggyStepWithTool: bool = {
     // BUG: uses `st.activeWorldGen` instead of `st.pinnedTurnGen`!
-    val eAssist = { seq: st.log.length(), kind: "assistant", turnId: st.turnCount, worldGen: st.activeWorldGen, role: "assistant", content: "call_tool", toolName: "" }
-    val eCall = { seq: st.log.length() + 1, kind: "tool_call", turnId: st.turnCount, worldGen: st.activeWorldGen, role: "assistant", content: "confined", toolName: "read_file" }
-    val eRes = { seq: st.log.length() + 2, kind: "tool_result", turnId: st.turnCount, worldGen: st.activeWorldGen, role: "tool", content: "executed", toolName: "read_file" }
+    val callId = deterministicCallId(st.turnCount, st.stepsInTurn)
+    val eAssist = { seq: st.log.length(), kind: "assistant", turnId: st.turnCount, worldGen: st.activeWorldGen, role: "assistant", content: "call_tool", toolName: "", toolCallId: "" }
+    val eCall = { seq: st.log.length() + 1, kind: "tool_call", turnId: st.turnCount, worldGen: st.activeWorldGen, role: "assistant", content: "confined", toolName: "read_file", toolCallId: callId }
+    val eRes = { seq: st.log.length() + 2, kind: "tool_result", turnId: st.turnCount, worldGen: st.activeWorldGen, role: "tool", content: "executed", toolName: "read_file", toolCallId: callId }
     all {
       st.stepsInTurn == 0,
       canRecordModelSuccess(st),

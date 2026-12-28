@@ -12,6 +12,7 @@ module harness_kernel_contracts {
     role: str,
     content: str,
     toolName: str,
+    toolCallId: str,
   }
 
   type ModelMessage = {
@@ -20,6 +21,7 @@ module harness_kernel_contracts {
     role: str,
     content: str,
     toolName: str,
+    toolCallId: str,
   }
 
   type ToolAccessClass = str
@@ -118,6 +120,16 @@ module harness_kernel_contracts {
   pure def canFinishTurn_valid(st: HarnessTurnState): Set[bool] =
     Set(true, false).filter(_r => canFinishTurn_ensures(st, _r))
 
+  pure def canCompactLog(st: HarnessTurnState): bool =
+    (st.turnPhase == "idle")
+
+  pure def canCompactLog_ensures(st: HarnessTurnState, res: bool): bool =
+    ((res == (st.turnPhase == "idle")))
+
+  // Nondeterministic oracle: ALL return values permitted by canCompactLog's LemmaScript contract
+  pure def canCompactLog_valid(st: HarnessTurnState): Set[bool] =
+    Set(true, false).filter(_r => canCompactLog_ensures(st, _r))
+
   pure def canApplyProfileReload(st: HarnessTurnState, nextGen: int, nextSessionStoreGen: int): bool =
     (((nextGen > st.activeWorldGen) and (nextSessionStoreGen == st.sessionStoreGen)) and ((st.turnPhase == "idle") or (st.pinnedTurnGen == st.activeWorldGen)))
 
@@ -137,8 +149,11 @@ module harness_kernel_contracts {
   pure def stepRecordModelSuccess_requires(st: HarnessTurnState, content: str): bool =
     (canRecordModelSuccess(st))
 
-  pure def stepRecordToolOutcome_requires(st: HarnessTurnState, toolName: str, argsSummary: str, resultContent: str): bool =
-    ((st.turnPhase == "running"))
+  pure def stepRecordToolOutcome_requires(st: HarnessTurnState, toolCallId: str, toolName: str, argsSummary: str, resultContent: str): bool =
+    ((st.turnPhase == "running")) and ((toolCallId != ""))
+
+  pure def stepCompactLog_requires(st: HarnessTurnState, summary: str): bool =
+    (canCompactLog(st))
 
   pure def stepFinishTurn_requires(st: HarnessTurnState): bool =
     (canFinishTurn(st))

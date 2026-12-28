@@ -596,6 +596,7 @@ export class ChordHarness {
               await hooks.beforeTool(normalizedCall.name);
             }
             const winner = toolsView.resolve(normalizedCall.name);
+            const path = normalizedCall.args.path;
             let output: string;
             let allowed = false;
 
@@ -603,11 +604,13 @@ export class ChordHarness {
               output = `DENIED (invalid_arguments: ${normalizedCall.parseError})`;
             } else if (!winner) {
               output = `DENIED: unknown tool "${normalizedCall.name}"`;
+            } else if (winner.payload.hasPathArg && path !== undefined && typeof path !== "string") {
+              output = "DENIED (invalid_arguments: path must be a string)";
             } else {
               const tool = winner.payload;
               const pathArg =
-                tool.hasPathArg && normalizedCall.args.path !== undefined
-                  ? String(normalizedCall.args.path)
+                tool.hasPathArg && typeof path === "string"
+                  ? path
                   : tool.hasPathArg && tool.allowRootPath
                     ? "."
                     : undefined;

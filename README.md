@@ -32,7 +32,7 @@ A small, verified, **everything-is-a-plugin** AI agent harness inspired by [Deep
   - **Append-only prefix preservation (`Theorem_AppendEvent_PrefixPreserved`):** Appending events strictly preserves all prior indices and sequential `seq` numbering.
   - **Lexical workspace path confinement (`Theorem_PathConfinement_NoEscape`):** `isPathConfined` guarantees non-negative depth at *every* prefix (blocking even temporary `../workspace/file` escapes), zero empty/`"."`/`".."` segments after normalization, and rejection of absolute paths, drive prefixes, and NUL bytes.
   - **Monotonic tool authorization (`Theorem_AuthorizeToolCall_MonotonicSafety`):** `readOnly` unconditionally blocks `"write"` tools, unconfined paths are blocked, `deniedTools` are blocked, and tightening policy never turns a denied call into an allowed call.
-  - **Pinned-turn, live-reload & tool-call pairing transitions (`Theorems 6–9`):** Live reloads preserve `pinnedTurnGen`, `pinnedReadOnly`, `sessionStoreGen`, and `log`; failed model attempts never alter `deriveMessages`; tool steps enforce pinned `readOnly` and path confinement; and every kernel transition preserves `areToolCallsPaired(deriveMessages(log))` (every `tool_call` pairs immediately with a matching `tool_result` sharing the same non-empty `toolCallId` and `toolName`, with zero orphaned `tool_result`s across retries or compactions).
+  - **Pinned-turn, live-reload & tool-call pairing transitions (`Theorems 6–9`):** Live reloads preserve `pinnedTurnGen`, `pinnedReadOnly`, `sessionStoreGen`, and `log`; failed model attempts never alter `deriveMessages`; tool steps enforce pinned `readOnly` and path confinement; and every kernel transition preserves `areToolCallsPaired(deriveMessages(log))` (adjacent calls and results share a non-empty `toolCallId` and have matching tool names across retries and compactions).
 - **Proof-Carrying Custom Space (`chord-lemmascript/witness`):**
   - `GREEDY_INSERTION_PACKER` (packs in raw load order) is **rejected by Dafny** (`HostObligation_SwapInvariant` fails on budget overflow).
   - `PRIORITY_BUDGET_PACKER` (computes permutation-invariant `minBudget`, sorts by `(priority DESC, tieRank ASC)`, proves `sumTokens <= budget`, and returns each section's verified 0-based slot index) is **verified by LemmaScript + Dafny** and executed live inside `ChordHarness`.
@@ -61,8 +61,17 @@ npm run test
 For real API calls with the interactive CLI (supporting live `/ro on|off`, `/model <name>`, `/deny <tool>`, `/allow <tool>`, `/compact <summary>`, and `--session <file.jsonl>` durable resume):
 
 ```sh
-DEEPSEEK_API_KEY=... npm run cli -- --workspace . --session .chord-session.jsonl
+DEEPSEEK_API_KEY=... npm run cli -- --workspace . --session ../chord-harness-session.jsonl
 ```
+
+Or with OpenAI (pass `--reasoning-effort none` for reasoning-default models in Chat Completions, or set `OPENAI_REASONING_EFFORT=none`):
+
+```sh
+OPENAI_API_KEY=... npm run cli -- --workspace . --session ../chord-harness-session.jsonl \
+  --base-url https://api.openai.com/v1 --api-key-env OPENAI_API_KEY --model gpt-6-luna --reasoning-effort none
+```
+
+The CLI starts in read-only mode with `deepseek-flash`. On `api.deepseek.com`, the adapter disables [thinking mode](https://api-docs.deepseek.com/guides/thinking_mode/) so a tool round trip needs only the portable chat history. Keep the session file outside the workspace so `grep_files` skips the conversation itself.
 
 For formal verification (`verify:dafny`, `verify:quint`, `verify:tlc`, `test:mbt`, `test:witness`), also clone and build sibling checkouts of [`midspiral/LemmaScript`](https://github.com/midspiral/LemmaScript) and [`midspiral/lemmascript-quint`](https://github.com/midspiral/lemmascript-quint) alongside Dafny 4.11+, Quint 0.32+, and Java 21 (for TLC).
 
@@ -93,7 +102,7 @@ const harness = new ChordHarness({
 const profile: HarnessProfile = {
   sessionId: "main-session",
   workspaceRoot: process.cwd(),
-  model: "deepseek-v1",
+  model: "deepseek-flash",
   readOnly: false,
   includeSubagentRealm: true,
 };
@@ -102,13 +111,13 @@ await harness.boot(profile);
 const turn1 = await harness.runTurn("List files in the workspace");
 
 // Live reload: toggle read-only and swap model while keeping `session-store` tied (0 reconnects!)
-const reload = await harness.reloadProfile({ ...profile, model: "deepseek-v2", readOnly: true });
+const reload = await harness.reloadProfile({ ...profile, model: "deepseek-v4-pro", readOnly: true });
 reload.retained; // includes "session-store" and "workspace-fs"
 
 await harness.dispose();
 ```
 
-For real API calls (including full OpenAI/DeepSeek function `tools` schemas, `tool_calls`, and `tool_call_id` replay across JSONL restarts), swap `llmModuleFactory` to `(profile) => createOpenAICompatibleLlmModule({ model: profile.model, baseUrl: "https://api.deepseek.com/v1", apiKeyEnv: "DEEPSEEK_API_KEY" })`.
+For real API calls (including full OpenAI/DeepSeek function `tools` schemas, `tool_calls`, and `tool_call_id` replay across JSONL restarts), swap `llmModuleFactory` to `(profile) => createOpenAICompatibleLlmModule({ model: profile.model, baseUrl: "https://api.deepseek.com", apiKeyEnv: "DEEPSEEK_API_KEY" })`.
 
 ---
 
@@ -128,7 +137,7 @@ proofs/harness_laws.dfy            Unbounded Dafny proofs of Theorems 1–9 (52 
 specs/harness.qnt                  Contract-linked multi-turn + live-reload + retry + compaction spec (6 invariants)
 specs/bug_*.qnt                    5 targeted negative controls (caught in both Quint sim & exhaustive TLC)
 test/harness.test.ts               17 core runtime, JSONL, gate, pinned-turn, slow-release, priority-reload & subagent tests
-test/http_cli.test.ts              4 HTTP tool-calling mock-server, toolCallId JSONL replay, grep symlink & CLI tests
+test/http_cli.test.ts              7 HTTP tool-calling mock-server, toolCallId JSONL replay, grep symlink & CLI tests
 test/mbt.test.ts                   Live `runQuintMBT` (60 traces, 660 steps, full event + toolCallId + disk observation, 0 mismatches)
 test/witness.test.ts               LemmaScript + Dafny prompt packer witness, duplicate sectionId & demo tests
 examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-turn live profile reload)
@@ -140,7 +149,7 @@ examples/live-harness-demo.ts      Standalone zero-API-key demo (including mid-t
 
 ```sh
 npm run typecheck       # Strict TypeScript check against installed chord-lemmascript
-npm run test            # Core, HTTP tool-calling & CLI tests (21 tests)
+npm run test            # Core, HTTP tool-calling & CLI tests (24 tests)
 npm run example:demo    # Run offline live plugin agent harness demo
 npm run cli -- --mock   # Run interactive CLI offline (or omit --mock for DeepSeek/OpenAI)
 npm run verify:dafny    # lsc gen-check + axiom-free check + Dafny (52 VCs, 0 errors)

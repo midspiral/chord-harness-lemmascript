@@ -9,6 +9,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -176,6 +177,8 @@ test("18. HTTP adapter sends tool schemas, executes multi-tool calls, replays ex
       // Check Request 1: sent Authorization header + JSON Schema tool definitions
       assert.equal(requests.length, 3); // 1 failed 503 + 2 successful steps
       assert.equal(requests[0]!.url, "/v1/chat/completions");
+      assert.ok(!("thinking" in requests[0]!.body));
+      assert.ok(!("reasoning_effort" in requests[0]!.body));
       assert.equal(requests[0]!.authorization, "Bearer sk-test-18");
       const toolNames = (requests[0]!.body.tools ?? []).map((t) => t.function.name).sort();
       assert.deepEqual(toolNames, ["grep_files", "list_dir", "read_file", "write_file"]);
@@ -246,7 +249,7 @@ test("19. HTTP adapter handles malformed tool JSON, tool execution errors, dupli
   assert.deepEqual(parsed[2]!.args, {});
 
   const replies: MockHttpReply[] = [
-    // Step 1: 3 tricky calls in one batch: malformed JSON, missing file (ENOENT), duplicate ID!
+    // Step 1: Malformed JSON, missing file, duplicate ID and non-string path in one batch.
     {
       body: {
         choices: [
@@ -258,13 +261,14 @@ test("19. HTTP adapter handles malformed tool JSON, tool execution errors, dupli
                 { id: "dup", type: "function", function: { name: "read_file", arguments: "{not-json" } },
                 { id: "dup", type: "function", function: { name: "read_file", arguments: '{"path":"missing.txt"}' } },
                 { id: "", type: "function", function: { name: "list_dir", arguments: "{}" } },
+                { id: "bad_path", type: "function", function: { name: "read_file", arguments: '{"path":["README.txt"]}' } },
               ],
             },
           },
         ],
       },
     },
-    // Step 2: model recovers cleanly from all 3 paired tool results
+    // Step 2: model recovers cleanly from all paired tool results
     {
       body: {
         choices: [{ message: { role: "assistant", content: "Recovered from errors." } }],
@@ -298,23 +302,25 @@ test("19. HTTP adapter handles malformed tool JSON, tool execution errors, dupli
 
       const t1 = await h.runTurn("Trigger edge cases");
       assert.equal(t1.finalContent, "Recovered from errors.");
-      assert.equal(t1.toolCallsExecuted.length, 3);
+      assert.equal(t1.toolCallsExecuted.length, 4);
       // Distinct non-empty IDs synthesized/deduplicated across the batch
       const ids = new Set(t1.toolCallsExecuted.map((c) => c.id));
-      assert.equal(ids.size, 3);
+      assert.equal(ids.size, 4);
       assert.equal(t1.toolCallsExecuted[0]!.allowed, false);
       assert.match(t1.toolCallsExecuted[0]!.output, /invalid_arguments/);
       assert.equal(t1.toolCallsExecuted[1]!.allowed, true);
       assert.match(t1.toolCallsExecuted[1]!.output, /^ERROR:/);
       assert.equal(t1.toolCallsExecuted[2]!.allowed, true);
       assert.match(t1.toolCallsExecuted[2]!.output, /README\.txt/);
+      assert.equal(t1.toolCallsExecuted[3]!.allowed, false);
+      assert.match(t1.toolCallsExecuted[3]!.output, /invalid_arguments/);
 
-      // Check step 2 HTTP messages: valid JSON arguments even for the malformed call, all 3 IDs paired
+      // Check step 2 HTTP messages: valid JSON arguments even for the malformed call, all IDs paired
       const step2Msgs = requests[1]!.body.messages;
       const assistCall = step2Msgs[2]!;
       assert.equal(assistCall.content, null);
-      assert.equal(assistCall.tool_calls?.length, 3);
-      for (let i = 0; i < 3; i++) {
+      assert.equal(assistCall.tool_calls?.length, 4);
+      for (let i = 0; i < t1.toolCallsExecuted.length; i++) {
         assert.doesNotThrow(() => JSON.parse(assistCall.tool_calls![i]!.function.arguments));
         assert.equal(step2Msgs[3 + i]!.tool_call_id, assistCall.tool_calls![i]!.id);
       }
@@ -469,4 +475,117 @@ test("21. Interactive CLI controller supports mock turns, live /ro /model /deny 
     await cli2.dispose();
     cleanup();
   }
+});
+
+test("22. DeepSeek CLI uses a non-thinking tool round trip without provider-specific replay state", async (t) => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const cli = createCliController({ ...parseCliArgs([], dir, {}), apiKeyEnv: "" });
+  const bodies: Array<{ model: string; thinking?: unknown; messages: OpenAIChatMessage[] }> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://api.deepseek.com/chat/completions");
+    bodies.push(JSON.parse(String(init.body)));
+    const message = bodies.length === 1
+      ? { content: null, tool_calls: [{ id: "ls", type: "function", function: { name: "list_dir", arguments: "{}" } }] }
+      : { content: "Done" };
+    return Response.json({ choices: [{ message }] });
+  });
+  try {
+    await cli.boot();
+    await cli.handleLine("List files");
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[1]!.messages.at(-1)?.tool_call_id, "ls");
+    for (const body of bodies) {
+      assert.equal(body.model, "deepseek-flash");
+      assert.deepEqual(body.thinking, { type: "disabled" });
+    }
+    await cli.dispose();
+
+    // OpenAI base URL picks up OPENAI_REASONING_EFFORT (or --reasoning-effort) and sends reasoning_effort.
+    const openaiOpts = parseCliArgs(
+      ["--base-url", "https://api.openai.com/v1", "--model", "gpt-6-luna", "--api-key-env", ""],
+      dir,
+      { OPENAI_REASONING_EFFORT: "none" },
+    );
+    assert.equal(openaiOpts.reasoningEffort, "none");
+    const openaiCli = createCliController(openaiOpts);
+    const openaiBodies: Array<{ model: string; thinking?: unknown; reasoning_effort?: unknown }> = [];
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.equal(url, "https://api.openai.com/v1/chat/completions");
+      openaiBodies.push(JSON.parse(String(init.body)));
+      return Response.json({ choices: [{ message: { content: "ok" } }] });
+    });
+    try {
+      await openaiCli.boot();
+      await openaiCli.handleLine("hello");
+      assert.equal(openaiBodies.length, 1);
+      assert.equal(openaiBodies[0]!.reasoning_effort, "none");
+      assert.ok(!("thinking" in openaiBodies[0]!));
+    } finally {
+      await openaiCli.dispose();
+    }
+  } finally {
+    await cli.dispose();
+    cleanup();
+  }
+});
+
+test("23. Resume restores legacy IDs and refuses incomplete or mismatched pairs before replay", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const sessionFilePath = join(dir, "events.jsonl");
+  const profile = { sessionId: "replay", sessionFilePath, workspaceRoot: dir, model: "m", readOnly: true };
+  const h = new ChordHarness({ defaultScript: [
+    { kind: "response", content: "", toolCalls: [{ id: "ls", name: "list_dir", args: {} }] },
+    { kind: "response", content: "Done" },
+  ] });
+  try {
+    assert.ok((await h.boot(profile)).ok);
+    await h.runTurn("List files");
+    const log = h.inspectTurnState().log;
+    await h.dispose();
+    const call = log.findIndex(e => e.kind === "tool_call");
+    assert.ok(call > 0);
+    for (const invalid of [
+      log.slice(0, call + 1),
+      log.map(e => e.kind === "tool_result" ? { ...e, toolCallId: "wrong" } : e),
+    ]) {
+      const raw = invalid.map(e => JSON.stringify(e)).join("\n") + "\n";
+      writeFileSync(sessionFilePath, raw);
+      const attempt = new ChordHarness();
+      try {
+        const res = await attempt.boot(profile);
+        assert.equal(res.ok, false);
+        assert.match(res.reason ?? "", /unpaired/i);
+        assert.equal(readFileSync(sessionFilePath, "utf8"), raw);
+      } finally {
+        await attempt.dispose();
+      }
+    }
+
+    // Pre-ID logs can also end with a complete JSON value without a trailing newline.
+    const legacy = log.map(({ toolCallId, ...event }) => JSON.stringify(event)).join("\n");
+    writeFileSync(sessionFilePath, legacy);
+    const resumed = new ChordHarness();
+    try {
+      assert.ok((await resumed.boot(profile)).ok);
+      const messages = [...resumed.snapshot().service("sessionStore").deriveMessages()];
+      assert.ok(areToolCallsPaired(messages));
+      assert.equal(messages.find(e => e.kind === "tool_call")?.toolCallId, `legacy_call_${call}`);
+      await resumed.runTurn("Next");
+      const raw = readFileSync(sessionFilePath, "utf8");
+      assert.ok(raw.startsWith(legacy + "\n"));
+      raw.trimEnd().split("\n").forEach((line, i) => assert.equal(JSON.parse(line).seq, i));
+    } finally {
+      await resumed.dispose();
+    }
+  } finally {
+    cleanup();
+  }
+});
+
+test("24. CLI processes queued input in order through /quit", () => {
+  const output = execFileSync(process.execPath, ["src/cli.ts", "--mock"], {
+    input: "hello\n/status\n/history\n/quit\nafter quit\n", encoding: "utf8", timeout: 10_000,
+  });
+  assert.match(output, /Echo: hello[\s\S]*acquiredGen=1[\s\S]*user\] hello[\s\S]*Disposing harness/);
+  assert.doesNotMatch(output, /after quit/);
 });

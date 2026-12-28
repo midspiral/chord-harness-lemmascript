@@ -16,6 +16,7 @@ import { defineModule, type ModuleDef } from "chord-lemmascript";
 
 import {
   appendSessionEvent,
+  areToolCallsPaired,
   countAttempts,
   deriveMessages,
   type ModelMessage,
@@ -64,11 +65,10 @@ const VALID_EVENT_KINDS: ReadonlySet<string> = new Set<SessionEventKind>([
   "turn_end",
 ]);
 
-function loadJsonlEvents(filePath: string): SessionEvent[] {
-  if (!existsSync(filePath)) return [];
-  const raw = readFileSync(filePath, "utf8").trim();
-  if (raw === "") return [];
-  const lines = raw.split("\n");
+function parseJsonlEvents(filePath: string, raw: string): SessionEvent[] {
+  const text = raw.trim();
+  if (text === "") return [];
+  const lines = text.split("\n");
   const events: SessionEvent[] = [];
   for (let i = 0; i < lines.length; i++) {
     const parsed = JSON.parse(lines[i]!) as Partial<SessionEvent>;
@@ -88,6 +88,20 @@ function loadJsonlEvents(filePath: string): SessionEvent[] {
       toolName: parsed.toolName ?? "",
       toolCallId: typeof parsed.toolCallId === "string" ? parsed.toolCallId : "",
     });
+    // Upgrade pre-ID pairs in memory using the serializer's stable fallback.
+    const prev = events[i - 1];
+    const ev = events[i]!;
+    if (
+      prev?.kind === "tool_call" && ev.kind === "tool_result" &&
+      prev.toolCallId === "" && ev.toolCallId === "" &&
+      prev.toolName === ev.toolName && prev.turnId === ev.turnId
+    ) {
+      prev.toolCallId = ev.toolCallId = `legacy_call_${prev.seq}`;
+    }
+  }
+  // The pairing preservation theorem assumes a paired initial history.
+  if (!areToolCallsPaired(deriveMessages(events))) {
+    throw new Error(`Unpaired tool call or result in JSONL session log at ${filePath}`);
   }
   return events;
 }
@@ -103,7 +117,9 @@ export function createSessionStoreModule<Services extends { sessionStore: Sessio
     provides: ["sessionStore"],
     config,
     acquire(ctx, _deps, cfg) {
-      let log: SessionEvent[] = cfg.filePath ? loadJsonlEvents(cfg.filePath) : [];
+      const raw = cfg.filePath && existsSync(cfg.filePath) ? readFileSync(cfg.filePath, "utf8") : "";
+      let log: SessionEvent[] = cfg.filePath ? parseJsonlEvents(cfg.filePath, raw) : [];
+      let separator = log.length > 0 && !raw.endsWith("\n") ? "\n" : "";
       if (cfg.filePath) {
         mkdirSync(dirname(cfg.filePath), { recursive: true });
       }
@@ -137,11 +153,13 @@ export function createSessionStoreModule<Services extends { sessionStore: Sessio
           if (isClosed) {
             throw new Error(`SessionStore "${cfg.sessionId}" (gen ${ctx.generation}) is closed`);
           }
-          log = appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName, toolCallId);
-          const ev = log[log.length - 1]!;
+          const next = appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName, toolCallId);
+          const ev = next[next.length - 1]!;
           if (cfg.filePath) {
-            appendFileSync(cfg.filePath, `${JSON.stringify(ev)}\n`, "utf8");
+            appendFileSync(cfg.filePath, `${separator}${JSON.stringify(ev)}\n`, "utf8");
+            separator = "";
           }
+          log = next;
           return ev;
         },
       };

@@ -39,6 +39,7 @@ export interface CliOptions {
   readonly model: string;
   readonly baseUrl: string;
   readonly apiKeyEnv: string;
+  readonly reasoningEffort?: string;
   readonly readOnly: boolean;
   readonly maxSteps: number;
   readonly maxRetries: number;
@@ -58,9 +59,10 @@ export const CLI_HELP_TEXT = [
   "  --workspace <dir>     Workspace root directory (default: cwd)",
   "  --session <file>      JSONL session log file for durable resume across restarts",
   "  --session-id <id>     Logical session identifier (default: cli-session)",
-  "  --model <name>        Model name (default: $CHORD_MODEL or deepseek-chat)",
-  "  --base-url <url>      OpenAI-compatible base URL (default: $CHORD_BASE_URL or https://api.deepseek.com/v1)",
+  "  --model <name>        Model name (default: $CHORD_MODEL or deepseek-flash)",
+  "  --base-url <url>      OpenAI-compatible base URL (default: $CHORD_BASE_URL or https://api.deepseek.com)",
   "  --api-key-env <ENV>   Env var holding API key (default: DEEPSEEK_API_KEY)",
+  "  --reasoning-effort <v> Optional reasoning_effort for Chat Completions (e.g. none)",
   "  --read-only           Start in read-only mode (default)",
   "  --rw, --writable      Start with write_file enabled",
   "  --max-steps <n>       Max LLM/tool steps per turn (default: 8)",
@@ -83,9 +85,11 @@ export function parseCliArgs(argv: readonly string[], cwd = process.cwd(), env =
   let workspaceRoot = cwd;
   let sessionId = "cli-session";
   let sessionFilePath: string | undefined;
-  let model = env.CHORD_MODEL ?? "deepseek-chat";
-  let baseUrl = env.CHORD_BASE_URL ?? "https://api.deepseek.com/v1";
+  let model = env.CHORD_MODEL ?? "deepseek-flash";
+  let baseUrl = env.CHORD_BASE_URL ?? "https://api.deepseek.com";
   let apiKeyEnv = "DEEPSEEK_API_KEY";
+  let reasoningEffort: string | undefined = env.CHORD_REASONING_EFFORT;
+  let explicitReasoningEffort = false;
   let readOnly = true;
   let maxSteps = 8;
   const maxRetries = 2;
@@ -125,6 +129,10 @@ export function parseCliArgs(argv: readonly string[], cwd = process.cwd(), env =
       case "--api-key-env":
         apiKeyEnv = takeValue(i++, arg);
         break;
+      case "--reasoning-effort":
+        reasoningEffort = takeValue(i++, arg);
+        explicitReasoningEffort = true;
+        break;
       case "--read-only":
         readOnly = true;
         break;
@@ -149,6 +157,16 @@ export function parseCliArgs(argv: readonly string[], cwd = process.cwd(), env =
     }
   }
 
+  if (!explicitReasoningEffort && reasoningEffort === undefined) {
+    try {
+      if (new URL(baseUrl).hostname === "api.openai.com" && env.OPENAI_REASONING_EFFORT) {
+        reasoningEffort = env.OPENAI_REASONING_EFFORT;
+      }
+    } catch {
+      // Leave invalid URL handling to runtime fetch.
+    }
+  }
+
   return {
     workspaceRoot,
     sessionId,
@@ -156,6 +174,7 @@ export function parseCliArgs(argv: readonly string[], cwd = process.cwd(), env =
     model,
     baseUrl,
     apiKeyEnv,
+    reasoningEffort,
     readOnly,
     maxSteps,
     maxRetries,
@@ -261,6 +280,7 @@ export function createCliController(options: CliOptions): CliController {
               model: p.model,
               baseUrl: options.baseUrl,
               apiKeyEnv: options.apiKeyEnv,
+              ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
             },
             p.model,
           ),
@@ -403,6 +423,8 @@ export async function runInteractiveCli(argv: readonly string[]): Promise<void> 
 
   const controller = createCliController(opts);
   const rl = createInterface({ input: process.stdin, output: process.stdout });
+  // Subscribe before boot so input arriving during a turn stays queued in order.
+  const lines = rl[Symbol.asyncIterator]();
   let disposed = false;
   const shutdown = async () => {
     if (disposed) return;
@@ -416,13 +438,13 @@ export async function runInteractiveCli(argv: readonly string[]): Promise<void> 
 
   try {
     console.log(await controller.boot());
-    while (true) {
-      let line: string;
-      try {
-        line = await rl.question(`\n[gen=${controller.harness.snapshot().generation}${controller.getProfile().readOnly ? " RO" : " RW"}]> `);
-      } catch {
-        break;
+    while (!disposed) {
+      if (process.stdin.isTTY) {
+        rl.setPrompt(`\n[gen=${controller.harness.snapshot().generation}${controller.getProfile().readOnly ? " RO" : " RW"}]> `);
+        rl.prompt();
       }
+      const { done, value: line } = await lines.next();
+      if (done) break;
       try {
         const res = await controller.handleLine(line);
         if (res.output) console.log(res.output);

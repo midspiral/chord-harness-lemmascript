@@ -27,7 +27,7 @@ jobs:
       typecheck: false
 
   # Job 2: Install chord-lemmascript from GitHub, typecheck, Quint + 5 negative controls,
-  # core + HTTP + CLI tests (21 tests), live MBT (60 traces), witness prompt packer (Dafny) & demo.
+  # core + HTTP + CLI tests (24 tests), live MBT (60 traces), witness prompt packer (Dafny) & demo.
   runtime:
     name: Typecheck, Quint, Core, MBT & Witness
     runs-on: ubuntu-24.04
@@ -84,7 +84,7 @@ jobs:
           npm run verify:quint
           git diff --exit-code -- src/harness_kernel.contracts.qnt
 
-      - name: Core, HTTP tool-calling & CLI tests (21 tests)
+      - name: Core, HTTP tool-calling & CLI tests (24 tests)
         working-directory: chord-harness-lemmascript
         run: npm run test
 

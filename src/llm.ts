@@ -114,6 +114,7 @@ export interface HttpLlmConfig {
   readonly model: string;
   readonly baseUrl: string;
   readonly apiKeyEnv: string;
+  readonly reasoningEffort?: string;
   readonly timeoutMs?: number;
 }
 
@@ -341,6 +342,14 @@ export function createOpenAICompatibleLlmModule<Services extends { llm: LlmAdapt
             model: cfg.model,
             messages,
           };
+          // DeepSeek thinking mode requires replaying reasoning_content with tools.
+          // Keep the durable transcript portable across model switches.
+          if (new URL(cfg.baseUrl).hostname === "api.deepseek.com") {
+            payload.thinking = { type: "disabled" };
+          }
+          if (typeof cfg.reasoningEffort === "string" && cfg.reasoningEffort !== "") {
+            payload.reasoning_effort = cfg.reasoningEffort;
+          }
           if (tools.length > 0) {
             payload.tools = tools;
             payload.tool_choice = "auto";

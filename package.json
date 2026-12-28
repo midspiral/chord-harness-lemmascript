@@ -1,0 +1,26 @@
+{
+  "name": "chord-harness-lemmascript",
+  "version": "0.1.0",
+  "description": "Verified everything-is-a-plugin AI agent harness built on chord-lemmascript with LemmaScript/Dafny domain proofs, proof-carrying prompt packing, and Quint/TLC + live MBT.",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "chord-lemmascript": "github:midspiral/chord-lemmascript"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "typecheck": "node scripts/verify.mjs typecheck",
+    "verify:dafny": "node scripts/verify.mjs dafny",
+    "verify:quint": "node scripts/verify.mjs quint",
+    "verify:tlc": "node scripts/verify.mjs tlc",
+    "test": "node scripts/verify.mjs test",
+    "test:mbt": "node scripts/verify.mjs mbt",
+    "test:witness": "node scripts/verify.mjs witness",
+    "example:demo": "node examples/live-harness-demo.ts",
+    "verify": "node scripts/verify.mjs all",
+    "verify:all": "node scripts/verify.mjs all-tlc"
+  }
+}

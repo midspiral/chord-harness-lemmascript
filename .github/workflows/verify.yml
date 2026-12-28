@@ -1,0 +1,140 @@
+name: Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  LEMMASCRIPT_REF: main
+  LEMMASCRIPT_QUINT_REF: main
+  QUINT_VERSION: 0.32.0
+
+jobs:
+  # Job 1: Standard Midspiral LemmaScript + Dafny reusable workflow (46 VCs)
+  dafny:
+    name: Dafny Proofs (46 VCs)
+    uses: midspiral/LemmaScript/.github/workflows/verify.yml@main
+    with:
+      backend: dafny
+      node-version: "24"
+      ls-ref: main
+      typecheck: false
+
+  # Job 2: Install chord-lemmascript from GitHub, typecheck, Quint + 4 negative controls,
+  # core runtime tests (7 tests), live MBT (60 traces), witness prompt packer (real Dafny) & demo.
+  runtime:
+    name: Typecheck, Quint, Core, MBT & Witness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout chord-harness-lemmascript
+        uses: actions/checkout@v6
+        with:
+          path: chord-harness-lemmascript
+
+      - name: Checkout LemmaScript
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/LemmaScript
+          ref: ${{ env.LEMMASCRIPT_REF }}
+          path: LemmaScript
+
+      - name: Checkout lemmascript-quint
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
+          path: lemmascript-quint
+
+      - name: Setup Dafny 4.11.0 (for witness prompt-packer gate tests)
+        uses: dafny-lang/setup-dafny-action@v1
+        with:
+          dafny-version: "4.11.0"
+
+      # Must run AFTER setup-dafny-action, which internally puts Node 16 onto PATH.
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Install dependencies (including github:midspiral/chord-lemmascript) & build toolchains
+        run: |
+          node --version
+          dafny --version
+          npm --prefix chord-harness-lemmascript install
+          npm --prefix LemmaScript ci
+          npm --prefix LemmaScript run build
+          npm --prefix lemmascript-quint ci
+          npm --prefix lemmascript-quint run build
+          npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Strict TypeScript typecheck
+        working-directory: chord-harness-lemmascript
+        run: npm run typecheck
+
+      - name: Quint contracts, simulation, and 4 negative controls
+        working-directory: chord-harness-lemmascript
+        run: |
+          npm run verify:quint
+          git diff --exit-code -- src/harness_kernel.contracts.qnt
+
+      - name: Core runtime & integration tests (7 tests)
+        working-directory: chord-harness-lemmascript
+        run: npm run test
+
+      - name: Live Quint MBT (60 traces, 660 steps)
+        working-directory: chord-harness-lemmascript
+        run: npm run test:mbt
+
+      - name: Proof-carrying prompt packer witness & demo tests (2 tests)
+        working-directory: chord-harness-lemmascript
+        run: npm run test:witness
+
+      - name: Run standalone offline demo
+        working-directory: chord-harness-lemmascript
+        run: npm run example:demo
+
+  # Job 3: Exhaustive TLC model checking (234,707 distinct states, depth 12) + 4 TLC negative controls
+  tlc:
+    name: Exhaustive TLC (234,707 states)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout chord-harness-lemmascript
+        uses: actions/checkout@v6
+        with:
+          path: chord-harness-lemmascript
+
+      - name: Checkout lemmascript-quint
+        uses: actions/checkout@v6
+        with:
+          repository: midspiral/lemmascript-quint
+          ref: ${{ env.LEMMASCRIPT_QUINT_REF }}
+          path: lemmascript-quint
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+
+      - name: Setup Java 21 (for Apalache / TLC)
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build lemmascript-quint + Quint
+        run: |
+          npm --prefix lemmascript-quint ci
+          npm --prefix lemmascript-quint run build
+          npm install --global @informalsystems/quint@${{ env.QUINT_VERSION }}
+
+      - name: Run exhaustive TLC model checking + 4 TLC negative controls
+        working-directory: chord-harness-lemmascript
+        run: npm run verify:tlc

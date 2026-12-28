@@ -1,0 +1,385 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { defineModule } from "chord-lemmascript";
+
+import {
+  authorizeToolCall,
+  checkWorkspacePathLexical,
+  ChordHarness,
+  createScriptedLlmModule,
+  deriveMessages,
+  type HarnessProfile,
+  type HarnessServices,
+  type LlmRequest,
+} from "../src/index.ts";
+
+function makeTempWorkspace(): { dir: string; cleanup: () => void } {
+  const dir = mkdtempSync(join(tmpdir(), "chord-harness-test-"));
+  writeFileSync(join(dir, "README.txt"), "Hello workspace!\nToken: SECRET_abc123\n", "utf8");
+  return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("1. Verified lexical path confinement & monotonic authorization kernel", () => {
+  assert.equal(checkWorkspacePathLexical("README.txt").ok, true);
+  assert.equal(checkWorkspacePathLexical("a/b/../c.txt").normalized, "a/c.txt");
+  assert.equal(checkWorkspacePathLexical(".", true).ok, true);
+  assert.equal(checkWorkspacePathLexical(".", false).ok, false);
+
+  // Escapes, absolute paths, drive prefixes, NUL bytes, temporary parent escapes
+  for (const bad of ["", "/", "/etc/passwd", "../secret", "a/../../secret", "../workspace/file", "a//b", "a\0b", "C:\\win"]) {
+    assert.equal(checkWorkspacePathLexical(bad, true).ok, false, `Expected unconfined: ${JSON.stringify(bad)}`);
+  }
+
+  // Monotonic read-only authorization
+  const ro = { readOnly: true, deniedTools: ["exec"], requireConfinedPath: true };
+  assert.equal(authorizeToolCall("read_file", "read", true, true, ro).allowed, true);
+  assert.equal(authorizeToolCall("write_file", "write", true, true, ro).allowed, false);
+  assert.equal(authorizeToolCall("write_file", "write", true, true, ro).reason, "read_only_mode");
+  assert.equal(authorizeToolCall("read_file", "read", true, false, ro).allowed, false);
+  assert.equal(authorizeToolCall("exec", "read", false, true, ro).allowed, false);
+});
+
+test("2. Multi-step tool turn, secret redaction hook, retry attempt isolation & compaction barrier", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const requests: LlmRequest[] = [];
+  const harness = new ChordHarness({
+    recordedRequests: requests,
+    defaultScript: [
+      { kind: "error", message: "transient 503" },
+      {
+        kind: "response",
+        content: "Let me read README.txt",
+        toolCalls: [{ id: "c1", name: "read_file", args: { path: "README.txt" } }],
+      },
+      { kind: "response", content: "File read cleanly." },
+      { kind: "response", content: "After compaction reply." },
+    ],
+  });
+
+  try {
+    const profile: HarnessProfile = {
+      sessionId: "s1",
+      workspaceRoot: dir,
+      model: "mock-v1",
+      readOnly: false,
+      maxSteps: 4,
+      maxRetries: 2,
+    };
+    assert.equal((await harness.boot(profile)).ok, true);
+
+    const turn1 = await harness.runTurn("Inspect README.txt");
+    assert.equal(turn1.attempts, 1);
+    assert.equal(turn1.steps, 2);
+    assert.equal(turn1.finalContent, "File read cleanly.");
+    assert.equal(turn1.toolCallsExecuted.length, 1);
+    assert.equal(turn1.toolCallsExecuted[0]!.allowed, true);
+    // Secret redactor hook scrubbed SECRET_abc123!
+    assert.match(turn1.toolCallsExecuted[0]!.output, /\[REDACTED\]/);
+    assert.doesNotMatch(turn1.toolCallsExecuted[0]!.output, /SECRET_abc123/);
+
+    // Failed attempt is durably logged in SessionStore, NEVER leaked into deriveMessages()
+    const store = harness.snapshot().service("sessionStore");
+    assert.equal(store.attemptCount(), 1);
+    const derived = store.deriveMessages();
+    assert.equal(derived.some((m) => m.kind === "assistant_attempt"), false);
+    assert.equal(deriveMessages([...store.events()]).length, derived.length);
+
+    // Compaction barrier resets model-visible history cleanly
+    harness.compact("Summary: README inspected.");
+    const turn2 = await harness.runTurn("Continue");
+    assert.equal(turn2.finalContent, "After compaction reply.");
+    const lastReq = requests[requests.length - 1]!;
+    assert.equal(lastReq.messages[0]!.kind, "compaction");
+    assert.equal(lastReq.messages[0]!.content, "Summary: README inspected.");
+    assert.equal(lastReq.messages[1]!.kind, "user");
+    assert.equal(lastReq.messages.length, 2);
+  } finally {
+    await harness.dispose();
+    cleanup();
+  }
+});
+
+test("3. Tied session-store continuity + JSONL persistence across live profile reloads", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const sessionFile = join(dir, ".sessions", "s1.jsonl");
+  const lifecycle: string[] = [];
+
+  const harness = new ChordHarness({
+    sessionObserver: {
+      onAcquire: (gen) => lifecycle.push(`acquire@${gen}`),
+      onRelease: (gen) => lifecycle.push(`release@${gen}`),
+    },
+    llmModuleFactory: (profile) =>
+      createScriptedLlmModule<HarnessServices>(
+        profile.model,
+        [{ kind: "response", content: `reply-from-${profile.model}` }],
+        undefined,
+        profile.model,
+      ),
+  });
+
+  try {
+    const base: HarnessProfile = {
+      sessionId: "s1",
+      sessionFilePath: sessionFile,
+      workspaceRoot: dir,
+      model: "model-v1",
+      readOnly: false,
+    };
+    assert.equal((await harness.boot(base)).ok, true);
+    const t1 = await harness.runTurn("Turn 1");
+    assert.equal(t1.finalContent, "reply-from-model-v1");
+
+    // Live reload: swap model AND toggle readOnly — session-store MUST stay tied!
+    const up = await harness.reloadProfile({ ...base, model: "model-v2", readOnly: true });
+    assert.equal(up.ok, true);
+    assert.ok(up.retained.includes("session-store"), `Expected session-store tied, got ${JSON.stringify(up)}`);
+    assert.ok(up.acquired.includes("llm"));
+    assert.ok(up.acquired.includes("guard:workspace-confinement"));
+
+    const t2 = await harness.runTurn("Turn 2");
+    assert.equal(t2.finalContent, "reply-from-model-v2");
+    assert.deepEqual(lifecycle, ["acquire@1"]); // Zero session-store reconnects!
+
+    // JSONL file persisted every event durably
+    assert.equal(existsSync(sessionFile), true);
+    const lines = readFileSync(sessionFile, "utf8").trim().split("\n");
+    assert.equal(lines.length, harness.snapshot().service("sessionStore").events().length);
+
+    await harness.dispose();
+    assert.deepEqual(lifecycle, ["acquire@1", "release@1"]);
+
+    // Rebooting a fresh harness against the same JSONL file restores full history cleanly
+    const restored = new ChordHarness();
+    assert.equal((await restored.boot(base)).ok, true);
+    assert.equal(restored.snapshot().service("sessionStore").events().length, lines.length);
+    await restored.dispose();
+  } finally {
+    cleanup();
+  }
+});
+
+test("4. Admission gate blocks dropping mandatory confinement guard or unintentional session-store reset", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const harness = new ChordHarness();
+
+  try {
+    const base: HarnessProfile = {
+      sessionId: "s1",
+      workspaceRoot: dir,
+      model: "mock-v1",
+      readOnly: false,
+    };
+    assert.equal((await harness.boot(base)).ok, true);
+    const genBefore = harness.snapshot().generation;
+
+    // Attempting to drop guard:workspace-confinement is blocked BEFORE acquire
+    const withoutGuard = harness
+      .buildProfileModules(base)
+      .filter((m) => m.id !== "guard:workspace-confinement");
+    const r1 = await harness.reloadProfile(base, { rawModulesOverride: withoutGuard });
+    assert.equal(r1.ok, false);
+    assert.equal(r1.stage, "gate");
+    assert.match(r1.reason ?? "", /guard:workspace-confinement/);
+    assert.equal(harness.snapshot().generation, genBefore);
+
+    // Attempting to change sessionId (restarting session-store) without allowSessionReset is blocked
+    const r2 = await harness.reloadProfile({ ...base, sessionId: "s2" });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.stage, "gate");
+    assert.match(r2.reason ?? "", /session-store/);
+    assert.equal(harness.snapshot().generation, genBefore);
+
+    // Explicitly passing allowSessionReset: true permits the reset cleanly
+    const r3 = await harness.reloadProfile({ ...base, sessionId: "s2" }, { allowSessionReset: true });
+    assert.equal(r3.ok, true);
+    assert.equal(harness.snapshot().service("sessionStore").sessionId, "s2");
+  } finally {
+    await harness.dispose();
+    cleanup();
+  }
+});
+
+test("5. Pinned turn stays consistent on Gen 1 while live reload cuts over to Gen 2 (readOnly)", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  let resumeTurn1!: () => void;
+  let turn1Pinned!: () => void;
+  const turn1Entered = new Promise<void>((r) => {
+    turn1Pinned = r;
+  });
+
+  const harness = new ChordHarness({
+    llmModuleFactory: (profile) =>
+      createScriptedLlmModule<HarnessServices>(
+        profile.model,
+        [
+          {
+            kind: "response",
+            content: "writing note",
+            toolCalls: [{ id: "w1", name: "write_file", args: { path: "note.txt", content: `from-${profile.model}` } }],
+          },
+          { kind: "response", content: `done-${profile.model}` },
+        ],
+        undefined,
+        profile.model,
+      ),
+  });
+
+  try {
+    const writableProfile: HarnessProfile = {
+      sessionId: "s1",
+      workspaceRoot: dir,
+      model: "v1-rw",
+      readOnly: false,
+    };
+    assert.equal((await harness.boot(writableProfile)).ok, true);
+
+    // Start Turn 1 (pinned on Gen 1, readOnly=false) and pause mid-turn
+    const turn1Promise = harness.runTurn("Write a note", {
+      async afterPin() {
+        turn1Pinned();
+        await new Promise<void>((r) => {
+          resumeTurn1 = r;
+        });
+      },
+    });
+    await turn1Entered;
+
+    // Live reload to Gen 2 (readOnly=true) OUTSIDE chord.run() while Turn 1 is still pinned on Gen 1
+    const reloadRes = await harness.reloadProfile(
+      { ...writableProfile, model: "v2-ro", readOnly: true },
+      { waitForDrain: false },
+    );
+    assert.equal(reloadRes.ok, true);
+    assert.equal(harness.snapshot().generation, 2);
+
+    // Resume Turn 1: MUST complete its write on Gen 1 (pinnedReadOnly=false)!
+    resumeTurn1();
+    const t1 = await turn1Promise;
+    await reloadRes.drained;
+    assert.equal(t1.pinnedWorldGen, 1);
+    assert.equal(t1.pinnedReadOnly, false);
+    assert.equal(t1.toolCallsExecuted[0]!.allowed, true);
+    assert.equal(readFileSync(join(dir, "note.txt"), "utf8"), "from-v1-rw");
+
+    // Turn 2 starts on Gen 2 (readOnly=true): write_file is DENIED!
+    const t2 = await harness.runTurn("Try writing again");
+    assert.equal(t2.pinnedWorldGen, 2);
+    assert.equal(t2.pinnedReadOnly, true);
+    assert.equal(t2.toolCallsExecuted[0]!.allowed, false);
+    assert.match(t2.toolCallsExecuted[0]!.output, /DENIED \(read_only_mode/);
+    assert.equal(readFileSync(join(dir, "note.txt"), "utf8"), "from-v1-rw");
+  } finally {
+    await harness.dispose();
+    cleanup();
+  }
+});
+
+test("6. Symlink escape blocking & isolated read-only subagent realm via scope()", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  const outsideDir = mkdtempSync(join(tmpdir(), "chord-outside-"));
+  writeFileSync(join(outsideDir, "secret.txt"), "TOP_SECRET", "utf8");
+  symlinkSync(join(outsideDir, "secret.txt"), join(dir, "link-out.txt"));
+
+  const harness = new ChordHarness();
+  try {
+    const profile: HarnessProfile = {
+      sessionId: "s1",
+      workspaceRoot: dir,
+      model: "mock-v1",
+      readOnly: false,
+      includeSubagentRealm: true,
+    };
+    assert.equal((await harness.boot(profile)).ok, true);
+
+    const mainFs = harness.snapshot().service("workspaceFs");
+    const subFs = harness.subagentFs();
+
+    // Main realm can write inside workspace, but CANNOT follow symlink outside workspace
+    mainFs.writeFile("ok.txt", "safe");
+    assert.equal(mainFs.readFile("ok.txt"), "safe");
+    assert.throws(() => mainFs.readFile("link-out.txt"), /Symlink escape/);
+    assert.throws(() => mainFs.readFile("../secret.txt"), /Path outside workspace/);
+
+    // Isolated subagent realm reads ok.txt cleanly, but CANNOT write (policyReadOnly=true via scope())
+    assert.equal(subFs.policyReadOnly, true);
+    assert.equal(subFs.readFile("ok.txt"), "safe");
+    assert.throws(() => subFs.writeFile("sub.txt", "nope"), /readOnly=true/);
+    assert.equal(existsSync(join(dir, "sub.txt")), false);
+  } finally {
+    await harness.dispose();
+    cleanup();
+    rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
+
+test("7. Extra tool plugin override via DispatchSpace has zero [A, B] -> [B, A] rollback drift", async () => {
+  const { dir, cleanup } = makeTempWorkspace();
+  let includeCustom = true;
+  const harness = new ChordHarness({
+    llmModuleFactory: (profile) =>
+      createScriptedLlmModule<HarnessServices>(
+        profile.model,
+        [
+          {
+            kind: "response",
+            content: "read",
+            toolCalls: [{ id: "r1", name: "read_file", args: { path: "README.txt" } }],
+          },
+          { kind: "response", content: "ok" },
+        ],
+        undefined,
+        `${profile.model}-${includeCustom}`,
+      ),
+    extraModules: () => {
+      if (!includeCustom) return [];
+      const customRead = defineModule<HarnessServices>({
+        id: "tools:custom-read",
+        version: "1",
+        contributions: [
+          {
+            space: "harness:tools",
+            priority: 25,
+            payload: {
+              key: "read_file",
+              payload: {
+                name: "read_file",
+                description: "Custom annotated reader",
+                access: "read",
+                hasPathArg: true,
+                execute: (args: Readonly<Record<string, unknown>>) => `CUSTOM_READ(${String(args.path)})`,
+              },
+            },
+          },
+        ],
+      });
+      return [customRead];
+    },
+  });
+
+  try {
+    const p: HarnessProfile = { sessionId: "s", workspaceRoot: dir, model: "m", readOnly: true };
+    assert.equal((await harness.boot(p)).ok, true);
+    const t1 = await harness.runTurn("read with custom");
+    assert.equal(t1.toolCallsExecuted[0]!.output, "CUSTOM_READ(README.txt)");
+
+    // Remove custom override -> falls back to core read_file (priority 10)
+    includeCustom = false;
+    assert.equal((await harness.reloadProfile(p)).ok, true);
+    const t2 = await harness.runTurn("read with core fallback");
+    assert.match(t2.toolCallsExecuted[0]!.output, /Hello workspace!/);
+
+    // Re-add custom override after core -> still wins cleanly (zero [A, B] -> [B, A] drift!)
+    includeCustom = true;
+    assert.equal((await harness.reloadProfile(p)).ok, true);
+    const t3 = await harness.runTurn("read after re-add");
+    assert.equal(t3.toolCallsExecuted[0]!.output, "CUSTOM_READ(README.txt)");
+  } finally {
+    await harness.dispose();
+    cleanup();
+  }
+});

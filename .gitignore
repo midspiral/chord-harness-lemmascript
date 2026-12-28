@@ -1,0 +1,6 @@
+node_modules/
+_apalache-out/
+.DS_Store
+*.log
+*.dfy.base
+*.dfy.merged

@@ -1,0 +1,126 @@
+/**
+ * Tied Append-Only Session Store Module (`chord-harness-lemmascript`)
+ *
+ * Stateful Chord resource that stays **tied** across live tool, prompt, guardrail, and
+ * model reloads. Supports both fast in-memory operation (default) and optional durable
+ * JSONL file backing (`filePath?: string`).
+ *
+ * Every log mutation and model-history projection executes through the Dafny-verified
+ * functions in `src/harness_kernel.ts` (`appendSessionEvent`, `deriveMessages`, `countAttempts`).
+ */
+
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+import { defineModule, type ModuleDef } from "chord-lemmascript";
+
+import {
+  appendSessionEvent,
+  countAttempts,
+  deriveMessages,
+  type ModelMessage,
+  type SessionEvent,
+  type SessionEventKind,
+} from "./harness_kernel.ts";
+
+export interface SessionStoreConfig {
+  readonly sessionId: string;
+  readonly filePath?: string;
+}
+
+export interface SessionStoreService {
+  readonly sessionId: string;
+  readonly filePath?: string;
+  readonly acquiredGen: number;
+  readonly closed: boolean;
+  events(): readonly SessionEvent[];
+  deriveMessages(): readonly ModelMessage[];
+  attemptCount(): number;
+  append(
+    kind: SessionEventKind,
+    turnId: number,
+    worldGen: number,
+    role: string,
+    content: string,
+    toolName?: string,
+  ): SessionEvent;
+}
+
+export interface SessionLifecycleObserver {
+  onAcquire?(gen: number, sessionId: string): void;
+  onRelease?(gen: number, sessionId: string): void;
+}
+
+function loadJsonlEvents(filePath: string): SessionEvent[] {
+  if (!existsSync(filePath)) return [];
+  const raw = readFileSync(filePath, "utf8").trim();
+  if (raw === "") return [];
+  const lines = raw.split("\n");
+  const events: SessionEvent[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const parsed = JSON.parse(lines[i]!) as SessionEvent;
+    if (parsed.seq !== i) {
+      throw new Error(`Corrupt JSONL session log at ${filePath}:${i + 1} (expected seq ${i}, got ${parsed.seq})`);
+    }
+    events.push(parsed);
+  }
+  return events;
+}
+
+export function createSessionStoreModule<Services extends { sessionStore: SessionStoreService }>(
+  config: SessionStoreConfig,
+  observer?: SessionLifecycleObserver,
+  version = "1",
+): ModuleDef<Services, readonly [], SessionStoreConfig> {
+  return defineModule<Services, readonly [], SessionStoreConfig>({
+    id: "session-store",
+    version,
+    provides: ["sessionStore"],
+    config,
+    acquire(ctx, _deps, cfg) {
+      let log: SessionEvent[] = cfg.filePath ? loadJsonlEvents(cfg.filePath) : [];
+      if (cfg.filePath) {
+        mkdirSync(dirname(cfg.filePath), { recursive: true });
+      }
+      let isClosed = false;
+      observer?.onAcquire?.(ctx.generation, cfg.sessionId);
+
+      const service: SessionStoreService = {
+        sessionId: cfg.sessionId,
+        filePath: cfg.filePath,
+        acquiredGen: ctx.generation,
+        get closed() {
+          return isClosed;
+        },
+        events() {
+          return log;
+        },
+        deriveMessages() {
+          return deriveMessages(log);
+        },
+        attemptCount() {
+          return countAttempts(log);
+        },
+        append(kind, turnId, worldGen, role, content, toolName = "") {
+          if (isClosed) {
+            throw new Error(`SessionStore "${cfg.sessionId}" (gen ${ctx.generation}) is closed`);
+          }
+          log = appendSessionEvent(log, kind, turnId, worldGen, role, content, toolName);
+          const ev = log[log.length - 1]!;
+          if (cfg.filePath) {
+            appendFileSync(cfg.filePath, `${JSON.stringify(ev)}\n`, "utf8");
+          }
+          return ev;
+        },
+      };
+
+      return {
+        services: { sessionStore: service } as Partial<Services>,
+        release() {
+          isClosed = true;
+          observer?.onRelease?.(ctx.generation, cfg.sessionId);
+        },
+      };
+    },
+  });
+}
